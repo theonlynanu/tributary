@@ -21,7 +21,8 @@ class Args {
             }
 
             if (i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0) {
-                values_[a] = argv[i++];
+                i++;
+                values_[a] = argv[i];
             } else {
                 values_[a] = "";
             }
