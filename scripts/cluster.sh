@@ -47,11 +47,16 @@ shift
 
 LOGDIR=/tmp/$USER/tributary-logs
 BROKER_BIN=./build/bin/broker
+# -n: don't read standard input. Without it, ssh passes whatever is on
+# its standard input to the remote command, and inside a
+# "while read ...; done < list" loop that is the rest of the list: the
+# first ssh swallows every remaining line, and the loop ends after one
+# broker.
 # BatchMode: fail instead of prompting for a password. accept-new: trust a
 # host the first time it's seen (recording its key in ~/.ssh/known_hosts),
 # but still refuse one whose key has changed since. Without it, ssh to a
 # host you've never logged into fails with "Host key verification failed".
-SSH=(ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new)
+SSH=(ssh -n -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new)
 
 # "id host port" for each broker line. `#` starts a comment.
 mapfile -t BROKERS < <(sed 's/#.*//' "$CONFIG" | awk '$1 == "broker" { print $2, $3, $4 }')
