@@ -1,6 +1,7 @@
 /**
  * Opening a connection to a server by hostname and port.
  */
+#pragma once
 
 #include <chrono>
 #include <cstdint>
