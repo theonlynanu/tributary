@@ -104,7 +104,7 @@ void Verifier::Note(std::string example) {
 
 void Verifier::AddAck(const AckedBatch& batch) {
     for (int32_t i = 0; i < batch.count; i++) {
-        acked_.push_back({Key(batch.producer, batch.first_seq + 1),
+        acked_.push_back({Key(batch.producer, batch.first_seq + i),
                           {batch.partition, batch.base_offset + i}});
     }
 }
@@ -189,6 +189,10 @@ VerifyReport Verifier::Finish() const {
         const auto copies = extra_copies_.equal_range(a.first);
         for (auto c = copies.first; c != copies.second && !at_acked_place;
              c++) {
+            at_acked_place = c->second.partition == a.second.partition &&
+                             c->second.offset == a.second.offset;
+        }
+        if (!at_acked_place) {
             r.moved++;
             note("moved: " + name(a.first) + " acknowledged at " +
                  Where(a.second.partition, a.second.offset) + " but found at " +
