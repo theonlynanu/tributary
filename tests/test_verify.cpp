@@ -56,6 +56,9 @@ void test_ack_lines() {
     CHECK(!ParseAck("ack 3 120 5 lg-2", &b));       // too short
     CHECK(!ParseAck("ack 3 120 5 lg-2 40 9", &b));  // too long
     CHECK(!ParseAck("ack 3 12x 5 lg-2 40", &b));
+    CHECK(!ParseAck("ack +3 120 5 lg-2 40", &b));  // from_chars takes no '+'
+    CHECK(!ParseAck("ack 4294967296 120 5 lg-2 40",
+                    &b));  // doesn't fit int32: would wrap to 0
 }
 
 void test_clean_run() {
@@ -139,6 +142,20 @@ void test_gaps_and_foreign_values() {
     CHECK_EQ(r.records_read, int64_t{3});
 }
 
+void test_other_producers_counted_apart() {
+    // The topic also holds an earlier run ("old") whose acks weren't given.
+    Verifier v;
+    v.AddAck(ack(0, 2, 1, "new", 0));
+    v.AddRecord(0, 0, MakeValue("old", 0, 0));
+    v.AddRecord(0, 1, MakeValue("old", 1, 0));
+    v.AddRecord(0, 2, MakeValue("new", 0, 0));
+    v.AddRecord(0, 3, MakeValue("new", 1, 0));  // written, reply lost
+    const VerifyReport r = v.Finish();
+    CHECK(r.ok());
+    CHECK_EQ(r.unacknowledged, int64_t{1});
+    CHECK_EQ(r.other_producers, int64_t{2});
+}
+
 }  // namespace
 }  // namespace tributary
 
@@ -151,5 +168,6 @@ int main() {
     tributary::test_moved();
     tributary::test_out_of_order();
     tributary::test_gaps_and_foreign_values();
+    tributary::test_other_producers_counted_apart();
     return tributary::ReportResults();
 }
