@@ -47,7 +47,11 @@ shift
 
 LOGDIR=/tmp/$USER/tributary-logs
 BROKER_BIN=./build/bin/broker
-SSH=(ssh -o BatchMode=yes -o ConnectTimeout=5)
+# BatchMode: fail instead of prompting for a password. accept-new: trust a
+# host the first time it's seen (recording its key in ~/.ssh/known_hosts),
+# but still refuse one whose key has changed since. Without it, ssh to a
+# host you've never logged into fails with "Host key verification failed".
+SSH=(ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new)
 
 # "id host port" for each broker line. `#` starts a comment.
 mapfile -t BROKERS < <(sed 's/#.*//' "$CONFIG" | awk '$1 == "broker" { print $2, $3, $4 }')
@@ -204,6 +208,28 @@ clean() {
         echo "$host: removed $data and $LOGDIR"
     done
 }
+
+# Before doing anything, make sure every remote host answers over ssh, so a
+# problem is reported once, clearly, instead of as a broker that "failed".
+check_hosts() {
+    local hosts host bad=0 out
+    hosts=$(for line in "${BROKERS[@]}"; do echo "${line#* }" | cut -d' ' -f1; done | sort -u)
+    for host in $hosts; do
+        is_local "$host" && continue
+        if ! out=$("${SSH[@]}" "$host" true 2>&1); then
+            echo "cluster.sh: cannot run commands on $host over ssh: ${out:-no output}" >&2
+            bad=1
+        fi
+    done
+    if [ $bad -eq 1 ]; then
+        echo "cluster.sh: check with: ssh <host> true   (it must not ask for anything)" >&2
+        exit 1
+    fi
+}
+
+case "$COMMAND" in
+    start | stop | kill | status | collect | clean) check_hosts ;;
+esac
 
 case "$COMMAND" in
     start) start "$@" ;;
