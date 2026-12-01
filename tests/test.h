@@ -50,20 +50,20 @@ inline int ReportResults() {
  * like 'CHECK_EQ(reader.u32(), 0x12345678u);' don't execute function calls
  * multiple times
  */
-#define CHECK_IMPL(actual, expected, print)                               \
-    do {                                                                  \
-        const auto& actual_ = (actual);                                   \
-        const auto& expected_ = (expected);                               \
-        ::tributary::g_test_checks++;                                     \
-        if (!(actual_ == expected_)) {                                    \
-            ::tributary::g_test_failures++;                               \
-            std::cout << "FAIL " << __FILE__ << ":" << "__LINE__" << ": " \
-                      << #actual << " = ";                                \
-            print(std::cout, actual_);                                    \
-            std::cout << ", expected ";                                   \
-            print(std::cout, expected_);                                  \
-            std::cout << "\n";                                            \
-        }                                                                 \
+#define CHECK_IMPL(actual, expected, print)                             \
+    do {                                                                \
+        const auto& actual_ = (actual);                                 \
+        const auto& expected_ = (expected);                             \
+        ::tributary::g_test_checks++;                                   \
+        if (!(actual_ == expected_)) {                                  \
+            ::tributary::g_test_failures++;                             \
+            std::cout << "FAIL " << __FILE__ << ":" << __LINE__ << ": " \
+                      << #actual << " = ";                              \
+            print(std::cout, actual_);                                  \
+            std::cout << ", expected ";                                 \
+            print(std::cout, expected_);                                \
+            std::cout << "\n";                                          \
+        }                                                               \
     } while (0)
 
 #define CHECK_EQ(actual, expected) \
