@@ -102,8 +102,8 @@ class Broker {
     FetchResponse HandleFetch(const FetchRequest& request);
     MetadataResponse HandleMetadata(const MetadataRequest& request) const;
 
-    // Wakes fetches waiting for new data.
-    void NotifyAppended();
+    // Wakes fetches waiting for new data. Returns new data version.
+    uint64_t NotifyAppended();
 
     const ClusterConfig config_;
     const int32_t id_;

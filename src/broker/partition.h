@@ -7,12 +7,19 @@
  */
 #pragma once
 
+#include <chrono>
+#include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
+#include <vector>
 
+#include "protocol/error_code.h"
 #include "protocol/messages.h"
 #include "storage/partition_log.h"
+#include "storage/partition_state.h"
 
 namespace tributary {
 
@@ -20,30 +27,59 @@ class Partition {
    public:
     enum class Role { kLeader, kFollower };
 
-    static std::unique_ptr<Partition> Open(const std::string& topic,
-                                           int32_t index,
-                                           const std::string& dir, Role role,
-                                           const PartitionLogOptions& options,
-                                           std::string* error);
+    /**
+     * What a follower's fetch changed for the leader, so the broker knows who
+     * to wake and what to log
+     */
+    struct FollowerFetchEffects {
+        bool hw_advanced = false;   // high watermark has been updated
+        bool isr_expanded = false;  // follower has rejoined the ISR
+    };
+
+    /**
+     * What Open found beyond the log's own recovery
+     */
+    struct OpenInfo {
+        StateStatus state_status = StateStatus::kMissing;
+        int64_t truncated_to_hw_records = 0;  // follower dropped above HW
+    };
+
+    /**
+     * Opens or creates this broker's replica of a partition in 'dir'.
+     *
+     * 'replicas' lists every replica's broker_id, preferred leader first. This
+     * replica leads if 'local_id' is first. Loads the state file (missing or
+     * corrupt -> HW=0) and, on followers, truncates log to the loaded HW.
+     *
+     * Returns nullptr with a message in *error if log or state cannot be read
+     * or if truncation fails.
+     */
+    static std::unique_ptr<Partition> Open(
+        const std::string& topic, int32_t index, const std::string& dir,
+        int32_t local_id, const std::vector<int32_t>& replicas,
+        const PartitionLogOptions& options, std::string* error);
 
     Partition(const Partition&) = delete;
     Partition& operator=(const Partition&) = delete;
 
     const std::string& topic() const { return topic_; }
     int32_t index() const { return index_; }
+    const std::vector<int32_t>& replicas() const { return replicas_; }
 
     /**
-     * Appends a single producer batch if this replica is the leader.
+     * LEADER: Appends a single producer batch.
      *
-     * 'batch' must be exactly one RecordBatch. Gets checked and stamped/
+     * 'batch' must be exactly one RecordBatch. Gets checked and stamped. If ISR
+     * has fewer than 'min_isr' members, returns kNotEnoughReplicas.
      *
      * Returns the result, kNone with base offset, or kNotLeader,
      * kCorruptMessage, or kUnknownServerError.
      */
-    ProduceResult Append(std::vector<uint8_t>* batch);
+    ProduceResult Append(std::vector<uint8_t>* batch, size_t min_isr = 0,
+                         int64_t* next_offset = nullptr);
 
     /**
-     * Reads whole batches from offset for a fetch response.
+     * LEADER: Reads whole batches from offset for a consumer fetch response.
      *
      * Consumers see only up to the high watermark, followers read up to the log
      * end.
@@ -51,7 +87,48 @@ class Partition {
      * Reports kNotLeader on follower replicas and kOffsetSetOutOfRange for
      * offsets beyond the log.
      */
-    FetchResult Read(int64_t offset, size_t max_bytes, bool for_follower);
+    FetchResult Read(int64_t offset, size_t max_bytes);
+
+    /**
+     * LEADER: Serves a fetch from follower with follower_id up to the log end.
+     *
+     * 'offset' is the followers log end offset (LEO), which may add it back to
+     * the ISR and may advance the HW.
+     *
+     * Errors: kNotLeader, kUnknownBroker (not a replica of this partition),
+     * kOffsetOutOfRange (follower has more log than the leader)
+     */
+    FetchResult ReadForFollower(int32_t follower_id, int64_t offset,
+                                size_t max_bytes,
+                                std::chrono::steady_clock::time_point now,
+                                FollowerFetchEffects* effects);
+
+    /**
+     * LEADER: Removes followers that haven't caught up for longer than 'max
+     * lag' from the ISR, and advances the HW if that unblocks. Returns removed
+     * broker ids. *hw_advanced is set if given.
+     */
+    std::vector<int32_t> ShrinkIsr(std::chrono::steady_clock::time_point now,
+                                   std::chrono::milliseconds max_lag,
+                                   bool* hw_advanced = nullptr);
+
+    /**
+     * FOLLOWER: Appends batches from a fetch response unchanged, and takes
+     * leader's HW (capped to local LEO).
+     *
+     * 'data' may be empty if you want to only pass on the new HW.
+     *
+     * Errors: kInvalidRequest if this replica is the leader, kCorruptMessage if
+     * any batch fails its checks, kUnknownServerError if the write fails.
+     */
+    ErrorCode AppendReplicated(const uint8_t* data, size_t n,
+                               int64_t leader_hw);
+
+    /**
+     * Writes leader epoch and HW to the state file if the HW has changed since
+     * the last save. Returns false on I/O error.
+     */
+    bool SaveState();
 
     /**
      * Fsyncs the log. Called on shutdown.
@@ -62,24 +139,59 @@ class Partition {
      * What opening the log found, for logging during recovery.
      */
     RecoveryInfo recovery() const;
+    OpenInfo open_info() const;
 
     int64_t high_watermark() const;
     int64_t log_end_offset() const;
     int32_t leader_epoch() const;
+    int32_t leader_id() const;
     bool is_leader() const;
+    std::vector<int32_t> isr() const;  // sorted. empty for followers
+    size_t isr_size() const;           // 0 for followers
 
    private:
-    Partition(std::string topic, int32_t index, Role role,
+    /**
+     * What the leader knows about a follower.
+     */
+    struct FollowerState {
+        int64_t leo = 0;  // fetch offset, has everything below
+
+        // last time follower was known to be caught up
+        std::chrono::steady_clock::time_point last_caught_up;
+
+        // Leader's LEO when it last answered this follower
+        int64_t leader_leo_at_last_fetch;
+
+        // when the leader last answered this follower
+        std::chrono::steady_clock::time_point last_fetch;
+    };
+
+    Partition(std::string topic, int32_t index, std::string dir,
+              int32_t local_id, std::vector<int32_t> replicas,
               std::unique_ptr<PartitionLog> log);
+
+    /**
+     * Recomputes HW from ISR. Returns true if it was updated. Caller holds mu_.
+     */
+    bool AdvanceHighWatermarkLocked();
 
     const std::string topic_;
     const int32_t index_;
+    const std::string dir_;
+    const int32_t local_id_;
+    const std::vector<int32_t> replicas_;
 
+    std::mutex save_mu_;  // serializes SaveState; taken before mu_, NEVER after
     mutable std::mutex mu_;  // Guards everything below
     Role role_;
+    int32_t leader_id_;
     int32_t leader_epoch_ = 0;
     std::unique_ptr<PartitionLog> log_;
     int64_t high_watermark_ = 0;
+    int64_t saved_high_watermark_ = -1;  // what is in state file (-1 = no save)
+    OpenInfo open_info_;
+    std::map<int32_t, FollowerState> followers_;  // leader only
+    std::set<int32_t> isr_;  // leader only; includes local_id_
 };
 
 }  // namespace tributary

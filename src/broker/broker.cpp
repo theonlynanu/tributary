@@ -3,13 +3,10 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
-#include <string>
 
 #include "common/assignment.h"
-#include "common/config.h"
 #include "common/log.h"
 #include "net/frame.h"
-#include "protocol/messages.h"
 #include "protocol/rpc.h"
 
 namespace tributary {
@@ -65,14 +62,9 @@ bool Broker::Start(std::string* error) {
                 continue;
             }
 
-            const Partition::Role role = replicas.front() == id_
-                                             ? Partition::Role::kLeader
-                                             : Partition::Role::kFollower;
-
             const std::string dir = config_.PartitionDir(id_, topic.name, p);
-
             std::string why;
-            auto partition = Partition::Open(topic.name, p, dir, role,
+            auto partition = Partition::Open(topic.name, p, dir, id_, replicas,
                                              options_.log_options, &why);
 
             if (!partition) {
@@ -89,13 +81,26 @@ bool Broker::Start(std::string* error) {
                          {"partition", p},
                          {"bytes_removed", info.bytes_removed}});
             }
+            const Partition::OpenInfo open = partition->open_info();
+            if (open.state_status == StateStatus::kCorrupt) {
+                LogWarn("state_file_corrupt",
+                        {{"topic", topic.name}, {"partition", p}});
+            }
+
+            if (open.truncated_to_hw_records > 0) {
+                LogInfo("truncated_to_high_watermark",
+                        {{"topic", topic.name},
+                         {"partition", p},
+                         {"records_removed", open.truncated_to_hw_records}});
+            }
 
             LogInfo("partition_opened",
                     {{"topic", topic.name},
                      {"partition", p},
-                     {"role",
-                      role == Partition::Role::kLeader ? "leader" : "follower"},
-                     {"log_end_offset", partition->log_end_offset()}});
+                     {"role", partition->is_leader() ? "leader" : "follower"},
+                     {"leader", partition->leader_id()},
+                     {"log_end_offset", partition->log_end_offset()},
+                     {"high_watermark", partition->high_watermark()}});
 
             partitions_[{topic.name, p}] = std::move(partition);
         }
@@ -164,12 +169,14 @@ Partition* Broker::FindPartition(const std::string& topic,
     return it == partitions_.end() ? nullptr : it->second.get();
 }
 
-void Broker::NotifyAppended() {
+uint64_t Broker::NotifyAppended() {
+    uint64_t version;
     {
         std::lock_guard<std::mutex> lock(data_mu_);
-        ++data_version_;
+        version = data_version_++;
     }
     data_cv_.notify_all();
+    return version;
 }
 
 void Broker::Serve(Socket socket) {
@@ -285,18 +292,43 @@ FetchResponse Broker::HandleFetch(const FetchRequest& request) {
                 any_error = true;
                 continue;
             }
-            const int32_t max_bytes =
-                std::clamp(entry.max_bytes, 1, kMaxFetchBytesPerPartition);
-            FetchResult result =
-                partition->Read(entry.fetch_offset,
-                                static_cast<size_t>(max_bytes), for_follower);
+            const int32_t max_bytes = static_cast<size_t>(
+                std::clamp(entry.max_bytes, 1, kMaxFetchBytesPerPartition));
+
+            FetchResult result;
+            if (!for_follower) {
+                result = partition->Read(entry.fetch_offset, max_bytes);
+            } else {
+                Partition::FollowerFetchEffects effects;
+                result = partition->ReadForFollower(
+                    request.replica_id, entry.fetch_offset, max_bytes,
+                    std::chrono::steady_clock::now(), &effects);
+
+                if (effects.isr_expanded) {
+                    LogInfo("isr_expanded",
+                            {{"topic", entry.topic},
+                             {"partition", entry.partition},
+                             {"replica", request.replica_id},
+                             {"isr_size", partition->isr_size()}});
+                }
+
+                if (effects.hw_advanced) {
+                    // Wake acks=all producers and consumers waiting on the HW.
+                    const uint64_t version = NotifyAppended();
+                    if (version == seen + 1) {
+                        seen = version;
+                    }
+                }
+            }
+
+            // Saw this pattern for error aggregation, really wanted to use it
             any_error |= result.error != ErrorCode::kNone;
             total_bytes += result.batches.size();
             response.results.push_back(std::move(result));
         }
 
-        // Answer now if there is enough data, an error to report, no time
-        // left, or the broker is stopping.
+        // Answer now if there is enough data, an error to report, no
+        // time left, or broker is stopping.
         if (total_bytes >=
                 static_cast<size_t>(std::max(request.min_bytes, 1)) ||
             any_error || stopping_ ||
