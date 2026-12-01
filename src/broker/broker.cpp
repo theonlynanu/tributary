@@ -20,6 +20,7 @@ constexpr int32_t kMaxFetchBytesPerPartition = 16 * 1024 * 1024;
 
 /** The longest a fetch may ask to wait. */
 constexpr int32_t kMaxFetchWaitMs = 30000;
+constexpr int32_t kMaxProduceTimeoutMs = 30000;
 
 bool ValidAcks(int16_t acks) {
     return acks == 0 || acks == 1 || acks == kAcksAll;
@@ -33,7 +34,14 @@ Broker::Broker(ClusterConfig config, int32_t id, BrokerOptions options)
 Broker::~Broker() {
     Stop();
 
-    // joins defensively so they are never destroyed while still joinable
+    for (auto& f : fetchers_) {
+        f->Join();
+    }
+
+    if (maintenance_.joinable()) {
+        maintenance_.join();
+    }
+
     for (std::thread& t : threads_) {
         if (t.joinable()) {
             t.join();
@@ -112,6 +120,34 @@ bool Broker::Start(std::string* error) {
     listener_ = Listener::Listen(port, error);
     if (!listener_) return false;
 
+    // One fetcher per leader this broker follows, for all partitions it follows
+    std::map<int32_t, std::vector<Partition*>> by_leader;
+    for (auto& entry : partitions_) {
+        Partition* p = entry.second.get();
+        if (!p->is_leader()) {
+            by_leader[p->leader_id()].push_back(p);
+        }
+    }
+
+    for (auto& entry : by_leader) {
+        const NodeAddress* leader = config_.FindBroker(entry.first);
+        if (!leader) {
+            if (error) {
+                *error = "leader " + std::to_string(entry.first) +
+                         " is not in the config";
+            }
+            return false;
+        }
+        fetchers_.push_back(std::make_unique<ReplicaFetcher>(
+            id_, *leader, entry.second, options_.fetcher));
+    }
+
+    for (auto& f : fetchers_) {
+        f->Start();
+    }
+
+    maintenance_ = std::thread([this] { Maintain(); });
+
     LogInfo("broker_started",
             {{"port", listener_->port()}, {"partitions", partitions_.size()}});
     return true;
@@ -136,6 +172,13 @@ void Broker::Run() {
     }
 
     // Stop() has shut down all connections, now waits for their threads
+    for (auto& f : fetchers_) {
+        f->Join();
+    }
+
+    if (maintenance_.joinable()) {
+        maintenance_.join();
+    }
     std::vector<std::thread> threads;
     {
         std::lock_guard<std::mutex> lock(conn_mu_);
@@ -147,7 +190,11 @@ void Broker::Run() {
     }
 
     for (auto& entry : partitions_) {
-        entry.second->Flush();
+        if (!entry.second->Flush()) {
+            LogWarn("flush_failed", {{"topic", entry.first.first},
+                                     {"partition", entry.first.second},
+                                     {"errno", errno}});
+        }
     }
     LogInfo("broker_stopped");
 }
@@ -158,6 +205,16 @@ void Broker::Stop() {
         if (stopping_.exchange(true)) return;  // already stopping
         for (Socket* s : open_sockets_) s->Shutdown();
     }
+
+    for (auto& f : fetchers_) {
+        f->RequestStop();
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(maintenance_mu_);
+        maintenance_cv_.notify_all();
+    }
+
     // Wake fetches waiting for data so they answer and their threads exit.
     std::lock_guard<std::mutex> lock(data_mu_);
     data_cv_.notify_all();
@@ -173,7 +230,7 @@ uint64_t Broker::NotifyAppended() {
     uint64_t version;
     {
         std::lock_guard<std::mutex> lock(data_mu_);
-        version = data_version_++;
+        version = ++data_version_;  // post/pre-increment syntax confuses me
     }
     data_cv_.notify_all();
     return version;
@@ -241,7 +298,9 @@ void Broker::Serve(Socket socket) {
 
 ProduceResponse Broker::HandleProduce(ProduceRequest& request) {
     ProduceResponse response;
+    std::vector<PendingAck> pending;
     bool appended = false;
+    const bool acks_all = request.acks == kAcksAll;
 
     for (ProduceEntry& entry : request.entries) {
         ProduceResult result;
@@ -254,14 +313,80 @@ ProduceResponse Broker::HandleProduce(ProduceRequest& request) {
         } else if (!partition) {
             result.error = ErrorCode::kUnknownTopicOrPartition;
         } else {
-            result = partition->Append(&entry.batch);
-            appended |= result.error == ErrorCode::kNone;
+            const size_t required = acks_all
+                                        ? std::min(options_.min_insync_replicas,
+                                                   partition->replicas().size())
+                                        : 0;
+            int64_t next_offset = 0;
+            result = partition->Append(&entry.batch, required, &next_offset);
+            if (result.error == ErrorCode::kNone) {
+                appended = true;
+                if (acks_all) {
+                    pending.push_back({response.results.size(), partition,
+                                       next_offset, required});
+                }
+            }
         }
         response.results.push_back(std::move(result));
     }
 
     if (appended) NotifyAppended();
+    if (!pending.empty()) {
+        WaitForCommit(request.timeout_ms, pending, &response);
+    }
     return response;
+}
+
+void Broker::WaitForCommit(int32_t timeout_ms,
+                           const std::vector<PendingAck>& pending,
+                           ProduceResponse* response) {
+    const int32_t wait_ms = std::clamp(timeout_ms, 0, kMaxProduceTimeoutMs);
+    const std::chrono::steady_clock::time_point deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+    std::vector<bool> done(pending.size(), false);
+
+    while (true) {
+        uint64_t seen;
+        {
+            std::lock_guard<std::mutex> lock(data_mu_);
+            seen = data_version_;
+        }
+
+        bool remaining = false;
+        for (size_t i = 0; i < pending.size(); i++) {
+            if (done[i]) continue;
+            const PendingAck& p = pending[i];
+
+            if (p.partition->high_watermark() < p.next_offset) {
+                remaining = true;
+                continue;
+            }
+            done[i] = true;
+
+            if (p.partition->isr_size() < p.required_isr) {
+                response->results[p.result_index].error =
+                    ErrorCode::kNotEnoughReplicas;
+            }
+        }
+
+        if (!remaining) return;
+
+        if (stopping_ || std::chrono::steady_clock::now() >= deadline) {
+            // Not committed in time
+            for (size_t i = 0; i < pending.size(); i++) {
+                if (!done[i]) {
+                    response->results[pending[i].result_index].error =
+                        ErrorCode::kRequestTimedOut;
+                }
+            }
+            return;
+        }
+
+        std::unique_lock<std::mutex> lock(data_mu_);
+        data_cv_.wait_until(lock, deadline, [&] {
+            return data_version_ != seen || stopping_.load();
+        });
+    }
 }
 
 FetchResponse Broker::HandleFetch(const FetchRequest& request) {
@@ -321,7 +446,8 @@ FetchResponse Broker::HandleFetch(const FetchRequest& request) {
                 }
             }
 
-            // Saw this pattern for error aggregation, really wanted to use it
+            // Found out this could be used for error aggregation, not sure
+            // it's necessary here but it's cool!
             any_error |= result.error != ErrorCode::kNone;
             total_bytes += result.batches.size();
             response.results.push_back(std::move(result));
@@ -341,6 +467,69 @@ FetchResponse Broker::HandleFetch(const FetchRequest& request) {
             return data_version_ != seen || stopping_.load();
         });
         if (!woke) return response;  // timed out with nothing new
+    }
+}
+
+void Broker::Maintain() {
+    // Check ISRs a few times per lag period so a dead follower is dropped soon
+    // after it runs out of time
+    const std::chrono::milliseconds tick =
+        std::clamp(options_.replica_lag_max / 4, std::chrono::milliseconds(10),
+                   std::chrono::milliseconds(250));
+    std::chrono::steady_clock::time_point next_checkpoint =
+        std::chrono::steady_clock::now() + options_.hw_checkpoint_interval;
+
+    while (true) {
+        {
+            std::unique_lock<std::mutex> lock(maintenance_mu_);
+            maintenance_cv_.wait_for(lock, tick,
+                                     [this] { return stopping_.load(); });
+            if (stopping_) return;
+        }
+        ShrinkIsrs();
+        const std::chrono::steady_clock::time_point now =
+            std::chrono::steady_clock::now();
+        if (now >= next_checkpoint) {
+            CheckpointAll();
+            next_checkpoint = now + options_.hw_checkpoint_interval;
+        }
+    }
+}
+
+void Broker::ShrinkIsrs() {
+    bool any_advanced = false;
+
+    for (auto& entry : partitions_) {
+        Partition* p = entry.second.get();
+
+        if (!p->is_leader()) continue;
+
+        bool advanced = false;
+        const std::vector<int32_t> removed =
+            p->ShrinkIsr(std::chrono::steady_clock::now(),
+                         options_.replica_lag_max, &advanced);
+
+        for (int32_t replica : removed) {
+            LogWarn("isr_shrunk", {{"topic", p->topic()},
+                                   {"partition", p->index()},
+                                   {"replica", replica},
+                                   {"isr_size", p->isr_size()}});
+        }
+        any_advanced |= advanced;
+    }
+
+    if (any_advanced) {
+        NotifyAppended();
+    }
+}
+
+void Broker::CheckpointAll() {
+    for (auto& entry : partitions_) {
+        if (!entry.second->SaveState()) {
+            LogWarn("checkpoint_failed", {{"topic", entry.first.first},
+                                          {"partition", entry.first.second},
+                                          {"errno", errno}});
+        }
     }
 }
 

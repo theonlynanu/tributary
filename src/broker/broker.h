@@ -8,10 +8,15 @@
  *  - Each connection gets its own thread which: reads a request, handles it,
  * sends the response, and repeats until the client disconnect or the broker
  * stops. Cleints send one request at a time per-connection.
+ *  - One ReplicaFetcher thread per leader this broker follows, copying that
+ * leader's partitions
+ *  - A maintenance thread that drops lagging followers from the ISR of the
+ * partitions this broker leads and checkpoints HWs
  */
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <map>
@@ -24,6 +29,7 @@
 #include <vector>
 
 #include "broker/partition.h"
+#include "broker/replica_fetcher.h"
 #include "common/config.h"
 #include "net/listener.h"
 #include "net/socket.h"
@@ -41,6 +47,10 @@ struct BrokerOptions {
      */
     int32_t listen_port = -1;
     PartitionLogOptions log_options;
+    size_t min_insync_replicas = 2;
+    std::chrono::milliseconds replica_lag_max{10000};
+    std::chrono::milliseconds hw_checkpoint_interval{1000};
+    ReplicaFetcherOptions fetcher;
 };
 
 class Broker {
@@ -102,6 +112,20 @@ class Broker {
     FetchResponse HandleFetch(const FetchRequest& request);
     MetadataResponse HandleMetadata(const MetadataRequest& request) const;
 
+    struct PendingAck {
+        size_t result_index;
+        Partition* partition;
+        int64_t next_offset;
+        size_t required_isr;
+    };
+    void WaitForCommit(int32_t timeout_ms,
+                       const std::vector<PendingAck>& pending,
+                       ProduceResponse* response);
+
+    void Maintain();
+    void ShrinkIsrs();
+    void CheckpointAll();
+
     // Wakes fetches waiting for new data. Returns new data version.
     uint64_t NotifyAppended();
 
@@ -121,6 +145,12 @@ class Broker {
     std::mutex conn_mu_;
     std::set<Socket*> open_sockets_;
     std::vector<std::thread> threads_;
+
+    // Created by Start(), stopped by Stop(), joined by Run()
+    std::vector<std::unique_ptr<ReplicaFetcher>> fetchers_;
+    std::thread maintenance_;
+    std::mutex maintenance_mu_;
+    std::condition_variable maintenance_cv_;
 
     // Long polling. Bumped on append, fetches wait for changes
     std::mutex data_mu_;
