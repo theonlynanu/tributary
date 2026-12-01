@@ -48,7 +48,7 @@ struct BrokerOptions {
     int32_t listen_port = -1;
     PartitionLogOptions log_options;
     size_t min_insync_replicas = 2;
-    std::chrono::milliseconds replica_lag_max{10000};
+    std::chrono::milliseconds replica_lag_max{5000};
     std::chrono::milliseconds hw_checkpoint_interval{1000};
     ReplicaFetcherOptions fetcher;
 };

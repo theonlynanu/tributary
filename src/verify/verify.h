@@ -71,7 +71,8 @@ struct VerifyReport {
     int64_t moved = 0;
     int64_t out_of_order = 0;
     int64_t duplicates = 0;
-    int64_t unacknowledged = 0;
+    int64_t unacknowledged = 0;   // from producers in the ack files
+    int64_t other_producers = 0;  // from producers with no acks given
 
     std::vector<std::string> examples;  // first few issues
 
@@ -122,7 +123,7 @@ class Verifier {
 
     std::unordered_map<std::string, uint32_t> producer_index_;
     std::unordered_map<uint64_t, Location> first_copy_;
-    std::unordered_map<uint64_t, Location> extra_copies_;
+    std::unordered_multimap<uint64_t, Location> extra_copies_;
     std::vector<std::pair<uint64_t, Location>> acked_;
 
     // Highest seq seen per (partition, producer)

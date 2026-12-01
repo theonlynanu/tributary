@@ -1,8 +1,8 @@
 #include "verify.h"
 
 #include <charconv>
+#include <limits>
 #include <sstream>
-#include <string>
 #include <unordered_set>
 
 namespace tributary {
@@ -11,6 +11,7 @@ namespace {
 // Largest sequence number allowed (40 bits of 1s)
 constexpr int64_t kMaxSeq = (int64_t{1} << 40) - 1;
 constexpr size_t kMaxExamples = 10;
+constexpr int64_t kMaxInt32 = std::numeric_limits<int32_t>::max();
 
 bool ParseInt(const std::string& s, int64_t* out) {
     const char* end = s.data() + s.size();
@@ -73,7 +74,8 @@ bool ParseAck(const std::string& line, AckedBatch* batch) {
     int64_t c = 0;
     if (!ParseInt(partition, &p) || !ParseInt(base, &batch->base_offset) ||
         !ParseInt(count, &c) || !ParseInt(first, &batch->first_seq) || p < 0 ||
-        c <= 0 || batch->base_offset < 0 || batch->first_seq < 0) {
+        p > kMaxInt32 || c <= 0 || c > kMaxInt32 || batch->base_offset < 0 ||
+        batch->first_seq < 0) {
         return false;
     }
 
@@ -171,8 +173,10 @@ VerifyReport Verifier::Finish() const {
     };
 
     std::unordered_set<uint64_t> acked_keys;
+    std::unordered_set<uint64_t> acked_producers;
     for (const auto& a : acked_) {
         acked_keys.insert(a.first);
+        acked_producers.insert(a.first >> 40);
         const auto first = first_copy_.find(a.first);
 
         if (first == first_copy_.end()) {
@@ -201,8 +205,11 @@ VerifyReport Verifier::Finish() const {
     }
 
     for (const auto& entry : first_copy_) {
-        if (acked_keys.count(entry.first) == 0) {
+        if (acked_keys.count(entry.first) != 0) continue;
+        if (acked_producers.count(entry.first >> 40) != 0) {
             r.unacknowledged++;
+        } else {
+            r.other_producers++;
         }
     }
     return r;

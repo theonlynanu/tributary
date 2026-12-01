@@ -42,8 +42,6 @@
 #include "client/client.h"
 #include "common/args.h"
 #include "common/config.h"
-#include "protocol/error_code.h"
-#include "protocol/messages.h"
 #include "verify/verify.h"
 
 using namespace tributary;
@@ -106,7 +104,7 @@ struct Settings {
     double rate = 0;  // records per second (across all threads)
     int64_t duration_s = 10;
     int64_t records = 0;  // 0 = run for full duration_s
-    int64_t acks = kAcksAll;
+    int16_t acks = kAcksAll;
     int64_t partition = -1;  // -1 = go through all partitions
     std::chrono::milliseconds timeout{10000};
 };
@@ -117,7 +115,8 @@ struct ThreadResult {
     int64_t batches = 0;
     std::map<std::string, int64_t> errors;  // by error name, in batches
     std::vector<int64_t> latencies_us;      // acknowledged batches only
-    std::string fatal;                      // couldn't start
+    int64_t max_any_us = 0;  // slowest batch, failed ones included
+    std::string fatal;       // couldn't start
 };
 
 /**
@@ -192,6 +191,7 @@ void RunThread(const Settings& s, int64_t index, int64_t my_records,
 
         out->sent += n;
         out->batches++;
+        out->max_any_us = std::max(out->max_any_us, latency_us);
 
         const char* error = ErrorName(r.error);
         if (r.error == ErrorCode::kNone) {
@@ -354,6 +354,7 @@ int main(int argc, char** argv) {
         }
         total.latencies_us.insert(total.latencies_us.end(),
                                   r.latencies_us.begin(), r.latencies_us.end());
+        total.max_any_us = std::max(total.max_any_us, r.max_any_us);
     }
 
     // Sort latencies/times, and compile statistics
@@ -368,6 +369,7 @@ int main(int argc, char** argv) {
     const double p99 = ms(Percentile(total.latencies_us, 99));
     const double max =
         ms(total.latencies_us.empty() ? 0 : total.latencies_us.back());
+    const double max_any = ms(total.max_any_us);
 
     // Assemble report (also excruciating)
     std::string errors_json = "{";
@@ -386,21 +388,23 @@ int main(int argc, char** argv) {
         "acked\":%lld,"
         "\"batches\":%lld,\"errors\":%s,\"records_per_s\":%.1f,\"mb_per_s\":%."
         "3f,"
-        "\"latency_ms\":{\"p50\":%.3f,\"p95\":%.3f,\"p99\":%.3f,\"max\":%.3f}}"
-        "\n",
+        "\"latency_ms\":{\"p50\":%.3f,\"p95\":%.3f,\"p99\":%.3f,\"max\":%.3f,"
+        "\"max_including_failed\":%.3f}}\n",
         s.topic.c_str(), acks.c_str(), static_cast<long long>(s.threads),
         static_cast<long long>(s.batch), static_cast<long long>(s.size),
         static_cast<long long>(rate), seconds,
         static_cast<long long>(total.sent), static_cast<long long>(total.acked),
         static_cast<long long>(total.batches), errors_json.c_str(), rps, mbps,
-        p50, p95, p99, max);
+        p50, p95, p99, max, max_any);
     std::fprintf(
         stderr,
         "loadgen: %lld of %lld records acked in %.1f s (%.0f records/s, %.2f "
         "MB/s); "
-        "batch latency p50 %.2f ms, p95 %.2f ms, p99 %.2f ms, max %.2f ms;%s\n",
+        "acked batch latency p50 %.2f ms, p95 %.2f ms, p99 %.2f ms, max %.2f "
+        "ms; "
+        "slowest batch, failed included, %.2f ms;%s\n",
         static_cast<long long>(total.acked), static_cast<long long>(total.sent),
-        seconds, rps, mbps, p50, p95, p99, max,
+        seconds, rps, mbps, p50, p95, p99, max, max_any,
         errors_text.empty() ? " no errors"
                             : (" failed batches:" + errors_text).c_str());
     return 0;

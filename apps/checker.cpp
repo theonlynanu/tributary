@@ -133,26 +133,28 @@ int main(int argc, char** argv) {
         stderr,
         "checker: %s: %lld records read, %lld acknowledged; lost %lld, moved "
         "%lld, "
-        "out of order %lld; duplicates %lld, unacknowledged %lld, foreign "
-        "%lld\n",
+        "out of order %lld; duplicates %lld, unacknowledged %lld; "
+        "other producers %lld, foreign %lld\n",
         r.ok() ? "PASS" : "FAIL", static_cast<long long>(r.records_read),
         static_cast<long long>(r.acked), static_cast<long long>(r.lost),
         static_cast<long long>(r.moved), static_cast<long long>(r.out_of_order),
         static_cast<long long>(r.duplicates),
         static_cast<long long>(r.unacknowledged),
+        static_cast<long long>(r.other_producers),
         static_cast<long long>(r.foreign));
     std::printf(
         "{\"topic\":\"%s\",\"ok\":%s,\"records_read\":%lld,\"acked\":%lld,"
         "\"lost\":%lld,"
         "\"moved\":%lld,\"out_of_order\":%lld,\"duplicates\":%lld,"
         "\"unacknowledged\":%lld,"
-        "\"foreign\":%lld,\"ack_lines\":%lld}\n",
+        "\"other_producers\":%lld,\"foreign\":%lld,\"ack_lines\":%lld}\n",
         topic.c_str(), r.ok() ? "true" : "false",
         static_cast<long long>(r.records_read), static_cast<long long>(r.acked),
         static_cast<long long>(r.lost), static_cast<long long>(r.moved),
         static_cast<long long>(r.out_of_order),
         static_cast<long long>(r.duplicates),
         static_cast<long long>(r.unacknowledged),
+        static_cast<long long>(r.other_producers),
         static_cast<long long>(r.foreign), static_cast<long long>(ack_lines));
     return r.ok() ? 0 : 1;
 }
