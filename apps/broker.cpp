@@ -70,6 +70,37 @@ int main(int argc, char** argv) {
     options.log_options.segment_bytes = static_cast<uint64_t>(segment_bytes);
     options.log_options.fsync_every_append = fsync_every_append;
 
+    // Replication settings
+    int64_t min_isr = 0;
+    int64_t fetch_max_bytes = 0;
+    if (!config.GetInt("min_insync_replicas",
+                       static_cast<int64_t>(options.min_insync_replicas),
+                       &min_isr, &error) ||
+        !config.GetMillis("replica_lag_time_max_ms", options.replica_lag_max,
+                          &options.replica_lag_max, &error) ||
+        !config.GetMillis("hw_checkpoint_interval_ms",
+                          options.hw_checkpoint_interval,
+                          &options.hw_checkpoint_interval, &error) ||
+        !config.GetMillis("replica_fetch_wait_ms", options.fetcher.max_wait,
+                          &options.fetcher.max_wait, &error) ||
+        !config.GetInt("replica_fetch_max_bytes",
+                       options.fetcher.max_bytes_per_partition,
+                       &fetch_max_bytes, &error)) {
+        return Fail(error);
+    }
+
+    if (min_isr < 1) {
+        return Fail("setting min_insync_replicas must be at least 1");
+    }
+    if (fetch_max_bytes < 1 || fetch_max_bytes > 16 * 1024 * 1024) {
+        return Fail(
+            "setting replica_fetch_max_bytes must be between 1 and 16777216 "
+            "(16MiB)");
+    }
+    options.min_insync_replicas = static_cast<size_t>(min_isr);
+    options.fetcher.max_bytes_per_partition =
+        static_cast<int32_t>(fetch_max_bytes);
+
     const std::string node = "broker-" + std::to_string(id);
     if (!InitLogging(
             node, args.Get("--log"),
