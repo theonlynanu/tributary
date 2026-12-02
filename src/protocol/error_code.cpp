@@ -32,6 +32,8 @@ const char* ErrorName(ErrorCode code) {
             return "UNKNOWN_MEMBER";
         case ErrorCode::kUnknownBroker:
             return "UNKNOWN_BROKER";
+        case ErrorCode::kConfigMismatch:
+            return "CONFIG_MISMATCH";
     }
     return "UNKNOWN_ERROR_CODE";
 }

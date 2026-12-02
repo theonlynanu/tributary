@@ -23,7 +23,7 @@ enum class ErrorCode : int16_t {
     kIllegalGeneration = 11,       // consumer group generation is out of date
     kUnknownMember = 12,           // coordinator unaware of this consumer
     kUnknownBroker = 13,           // controller unaware of this broker
-
+    kConfigMismatch = 14,  // broker's cluster config differs from controller's
 };
 
 /**

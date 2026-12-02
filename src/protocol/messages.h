@@ -32,6 +32,12 @@ enum class MessageType : int16_t {
     kFetchResponse = 4,
     kMetadataRequest = 5,
     kMetadataResponse = 6,
+    kBrokerRegisterRequest = 7,
+    kBrokerRegisterResponse = 8,
+    kBrokerHeartbeatRequest = 9,
+    kBrokerHeartbeatResponse = 10,
+    kAlterIsrRequest = 11,
+    kAlterIsrResponse = 12,
 };
 
 /**
@@ -73,6 +79,9 @@ struct ProduceRequest {
     std::vector<ProduceEntry> entries;
 };
 
+/**
+ * Outcome for one partition of a ProduceRequest.
+ */
 struct ProduceResult {
     std::string topic;
     int32_t partition = 0;
@@ -85,7 +94,7 @@ struct ProduceResponse {
     std::vector<ProduceResult> results;
 };
 
-// -------------- PRODUCER MESSAGING -------------- //
+// -------------- FOLLOWER/CONSUMER MESSAGING -------------- //
 
 struct FetchEntry {
     std::string topic;
@@ -103,6 +112,9 @@ struct FetchRequest {
     std::vector<FetchEntry> entries;
 };
 
+/**
+ * What was read from one partition.
+ */
 struct FetchResult {
     std::string topic;
     int32_t partition = 0;
@@ -148,6 +160,68 @@ struct MetadataResponse {
     std::vector<TopicMetadata> topics;
 };
 
+// -------------- CONTROLLER MESSAGING -------------- //
+
+struct LeaderAndIsr {
+    std::string topic;
+    int32_t partition = 0;
+    int32_t leader_id = -1;
+    int32_t leader_epoch = 0;
+    int32_t isr_version = 0;
+    std::vector<int32_t> replicas;  // preferred leader first
+    std::vector<int32_t> isr;       // same order as replicas
+};
+
+struct BrokerRegisterRequest {
+    static constexpr MessageType kType = MessageType::kBrokerRegisterRequest;
+    int32_t broker_id = 0;
+    std::string host;
+    uint16_t port = 0;
+    uint32_t config_fingerprint = 0;
+};
+
+struct BrokerRegisterResponse {
+    static constexpr MessageType kType = MessageType::kBrokerRegisterResponse;
+    ErrorCode error = ErrorCode::kNone;
+    int64_t broker_epoch = -1;
+};
+
+struct BrokerHeartbeatRequest {
+    static constexpr MessageType kType = MessageType::kBrokerHeartbeatRequest;
+    int32_t broker_id = 0;
+    int64_t broker_epoch = -1;
+    int64_t metadata_version = -1;
+};
+
+struct BrokerHeartbeatResponse {
+    static constexpr MessageType kType = MessageType::kBrokerHeartbeatResponse;
+    ErrorCode error = ErrorCode::kNone;
+    int64_t metadata_version = -1;
+    bool has_state = false;
+    std::vector<BrokerInfo> live_brokers;
+    std::vector<LeaderAndIsr> partitions;
+};
+
+/**
+ * Partition leader's request, sent to controller, to change its ISR.
+ */
+struct AlterIsrRequest {
+    static constexpr MessageType kType = MessageType::kAlterIsrRequest;
+    int32_t broker_id = 0;
+    int64_t broker_epoch = -1;
+    std::string topic;
+    int32_t partition = 0;
+    int32_t leader_epoch = 0;
+    int32_t isr_version = 0;
+    std::vector<int32_t> isr;
+};
+
+struct AlterIsrResponse {
+    static constexpr MessageType kType = MessageType::kAlterIsrResponse;
+    ErrorCode error = ErrorCode::kNone;
+    LeaderAndIsr state;
+};
+
 // -------------- BODY ENCODING/DECODING -------------- //
 
 void Encode(ByteWriter& writer, const ProduceRequest& msg);
@@ -156,6 +230,12 @@ void Encode(ByteWriter& writer, const FetchRequest& msg);
 void Encode(ByteWriter& writer, const FetchResponse& msg);
 void Encode(ByteWriter& writer, const MetadataRequest& msg);
 void Encode(ByteWriter& writer, const MetadataResponse& msg);
+void Encode(ByteWriter& writer, const BrokerRegisterRequest& msg);
+void Encode(ByteWriter& writer, const BrokerRegisterResponse& msg);
+void Encode(ByteWriter& writer, const BrokerHeartbeatRequest& msg);
+void Encode(ByteWriter& writer, const BrokerHeartbeatResponse& msg);
+void Encode(ByteWriter& writer, const AlterIsrRequest& msg);
+void Encode(ByteWriter& writer, const AlterIsrResponse& msg);
 
 bool Decode(ByteReader& reader, ProduceRequest* msg);
 bool Decode(ByteReader& reader, ProduceResponse* msg);
@@ -163,6 +243,12 @@ bool Decode(ByteReader& reader, FetchRequest* msg);
 bool Decode(ByteReader& reader, FetchResponse* msg);
 bool Decode(ByteReader& reader, MetadataRequest* msg);
 bool Decode(ByteReader& reader, MetadataResponse* msg);
+bool Decode(ByteReader& reader, BrokerRegisterRequest* msg);
+bool Decode(ByteReader& reader, BrokerRegisterResponse* msg);
+bool Decode(ByteReader& reader, BrokerHeartbeatRequest* msg);
+bool Decode(ByteReader& reader, BrokerHeartbeatResponse* msg);
+bool Decode(ByteReader& reader, AlterIsrRequest* msg);
+bool Decode(ByteReader& reader, AlterIsrResponse* msg);
 
 // -------------- WHOLE MESSAGE ENCODING/DECODING -------------- //
 
