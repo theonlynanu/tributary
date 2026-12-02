@@ -347,6 +347,106 @@ void test_call_over_loopback() {
     CHECK(io == IoStatus::kClosed);
 }
 
+// ---------------------------------------------------------------------------
+// Controller messages
+
+LeaderAndIsr sample_row() {
+    LeaderAndIsr p;
+    p.topic = "orders";
+    p.partition = 4;
+    p.leader_id = 2;
+    p.leader_epoch = 7;
+    p.isr_version = 12;
+    p.replicas = {2, 3, 1};
+    p.isr = {2, 1};
+    return p;
+}
+
+bool same_row(const LeaderAndIsr& a, const LeaderAndIsr& b) {
+    return a.topic == b.topic && a.partition == b.partition &&
+           a.leader_id == b.leader_id && a.leader_epoch == b.leader_epoch &&
+           a.isr_version == b.isr_version && a.replicas == b.replicas &&
+           a.isr == b.isr;
+}
+
+void test_controller_messages_round_trip() {
+    BrokerRegisterRequest reg;
+    reg.broker_id = 3;
+    reg.host = "linux-078";
+    reg.port = 41103;
+    reg.config_fingerprint = 0xdeadbeef;
+    BrokerRegisterRequest reg2;
+    CHECK(round_trips(reg, &reg2));
+    CHECK_EQ(reg2.host, std::string("linux-078"));
+    CHECK_EQ_HEX(reg2.config_fingerprint, 0xdeadbeefu);
+
+    BrokerRegisterResponse rr;
+    rr.error = ErrorCode::kConfigMismatch;
+    rr.broker_epoch = 1234567890123;
+    BrokerRegisterResponse rr2;
+    CHECK(round_trips(rr, &rr2));
+    CHECK_EQ(rr2.error, ErrorCode::kConfigMismatch);
+    CHECK_EQ(rr2.broker_epoch, int64_t{1234567890123});
+
+    BrokerHeartbeatRequest hb;
+    hb.broker_id = 1;
+    hb.broker_epoch = 9;
+    hb.metadata_version = -1;
+    BrokerHeartbeatRequest hb2;
+    CHECK(round_trips(hb, &hb2));
+    CHECK_EQ(hb2.metadata_version, int64_t{-1});
+
+    BrokerHeartbeatResponse hr;
+    hr.metadata_version = 44;
+    hr.has_state = true;
+    hr.live_brokers = {{1, "a", 41101}, {3, "c", 41103}};
+    hr.partitions = {sample_row(), LeaderAndIsr{}};
+    hr.partitions[1].leader_id = -1;
+    BrokerHeartbeatResponse hr2;
+    CHECK(round_trips(hr, &hr2));
+    CHECK(hr2.has_state);
+    CHECK_EQ(hr2.live_brokers.size(), size_t{2});
+    CHECK_EQ(hr2.partitions.size(), size_t{2});
+    if (hr2.partitions.size() == 2) {
+        CHECK(same_row(hr2.partitions[0], sample_row()));
+        CHECK_EQ(hr2.partitions[1].leader_id, -1);
+    }
+
+    AlterIsrRequest ai;
+    ai.broker_id = 2;
+    ai.broker_epoch = 31;
+    ai.topic = "orders";
+    ai.partition = 4;
+    ai.leader_epoch = 7;
+    ai.isr_version = 12;
+    ai.isr = {2};
+    AlterIsrRequest ai2;
+    CHECK(round_trips(ai, &ai2));
+    CHECK(ai2.isr == std::vector<int32_t>({2}));
+    CHECK_EQ(ai2.isr_version, 12);
+
+    AlterIsrResponse ar;
+    ar.error = ErrorCode::kFencedEpoch;
+    ar.state = sample_row();
+    AlterIsrResponse ar2;
+    CHECK(round_trips(ar, &ar2));
+    CHECK_EQ(ar2.error, ErrorCode::kFencedEpoch);
+    CHECK(same_row(ar2.state, sample_row()));
+}
+
+void test_heartbeat_response_bad_flag_rejected() {
+    // has_state is 0 or 1; anything else means the bytes are wrong.
+    BrokerHeartbeatResponse hr;
+    std::vector<uint8_t> bytes = EncodeMessage(1, hr);
+    bytes[kMessageHeaderSize + 2 + 8] = 2;  // after error and version
+    BrokerHeartbeatResponse out;
+    CHECK(!DecodeMessage(bytes, &out));
+    CHECK_EQ(std::string(ErrorName(ErrorCode::kConfigMismatch)),
+             std::string("CONFIG_MISMATCH"));
+    CHECK_EQ(std::string(MessageTypeName(MessageType::kAlterIsrResponse)),
+             std::string("AlterIsrResponse"));
+}
+
 }  // namespace
 }  // namespace tributary
 
@@ -364,5 +464,7 @@ int main() {
     tributary::test_unknown_error_code_is_kept();
     tributary::test_error_names();
     tributary::test_call_over_loopback();
+    tributary::test_controller_messages_round_trip();
+    tributary::test_heartbeat_response_bad_flag_rejected();
     return tributary::ReportResults();
 }
