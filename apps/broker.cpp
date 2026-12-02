@@ -108,7 +108,7 @@ int main(int argc, char** argv) {
         return Fail("cannot open log file " + args.Get("--log"));
     }
 
-    // Signals: block SIGINT and SIGTERM in every thread (threads inherit the
+    // block SIGINT and SIGTERM in every thread (threads inherit the
     // mask of the thread that creates them)
     sigset_t stop_signals;
     sigemptyset(&stop_signals);
