@@ -2,19 +2,11 @@
 
 #include <algorithm>
 #include <cerrno>
-#include <chrono>
-#include <cstdint>
 #include <filesystem>
-#include <mutex>
 #include <utility>
-#include <vector>
 
-#include "common/config.h"
 #include "common/log.h"
 #include "net/frame.h"
-#include "net/socket.h"
-#include "protocol/error_code.h"
-#include "protocol/messages.h"
 #include "protocol/rpc.h"
 #include "storage/file_io.h"
 
@@ -35,10 +27,10 @@ Controller::Controller(ClusterConfig config, ControllerOptions options)
     : config_(std::move(config)),
       options_(std::move(options)),
       fingerprint_(ConfigFingerprint(config_)),
-      state_(config, Clock::now()) {
+      state_(config_, Clock::now()) {
     const std::string dir = options_.state_dir.empty()
                                 ? config_.data_dir + "/controller"
-                                : options.state_dir;
+                                : options_.state_dir;
     state_path_ = dir + "/controller.state";
 }
 

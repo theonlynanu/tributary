@@ -86,8 +86,8 @@ void ClusterState::SortLikeReplicas(LeaderAndIsr* row) {
         if (Contains(row->isr, rep)) {
             sorted.push_back(rep);
         }
-        row->isr = sorted;
     }
+    row->isr = sorted;
 }
 
 bool ClusterState::IsLive(int32_t id) const {
@@ -346,14 +346,15 @@ bool ClusterState::Restore(const std::string& text, std::string* error) {
             if (!(words >> topic >> p >> leader >> epoch >> isr_version >>
                   isr) ||
                 !ParseInt(p, &p_i) || !ParseInt(leader, &leader_i) ||
-                !ParseInt(epoch, &epoch_i) || !ParseInt(isr_version, &p_i) ||
-                epoch_i < 0 || version_i < 0) {
+                !ParseInt(epoch, &epoch_i) ||
+                !ParseInt(isr_version, &version_i) || epoch_i < 0 ||
+                version_i < 0) {
                 return fail(where + "malformed partition line");
             }
 
             const auto it = restored.find({topic, static_cast<int32_t>(p_i)});
             if (it == restored.end()) {
-                return fail(where + topic + "-" + " is not in the config");
+                return fail(where + topic + "-" + p + " is not in the config");
             }
 
             LeaderAndIsr s = it->second;
@@ -363,10 +364,13 @@ bool ClusterState::Restore(const std::string& text, std::string* error) {
 
             for (int32_t rep : s.isr) {
                 if (!Contains(s.replicas, rep)) {
-                    return fail(where + "leader not in the ISR");
+                    return fail(where + "ISR contains a non-replica");
                 }
             }
-
+            s.leader_id = static_cast<int32_t>(leader_i);
+            if (s.leader_id != -1 && !Contains(s.isr, s.leader_id)) {
+                return fail(where + "leader not in the ISR");
+            }
             s.leader_epoch = static_cast<int32_t>(epoch_i);
             s.isr_version = static_cast<int32_t>(version_i);
             SortLikeReplicas(&s);
