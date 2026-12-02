@@ -128,6 +128,16 @@ bool LoadClusterConfig(const std::string& path, ClusterConfig* out,
                        std::string* error);
 
 /**
+ * 32-bit hash (FNV-1a) of everything the node must agree on: controller id,
+ * each broker's (id, host, port), each topic's (name, partition count,
+ * replication factor).
+ *
+ * Brokers send it when registering with the controller to ensure proper
+ * configuration before registration.
+ */
+uint32_t ConfigFingerprint(const ClusterConfig& config);
+
+/**
  * Replaces $NAME and ${NAME} in 'in' with environment variable values.
  * Returns false, naming the variable, if one isn't set.
  */

@@ -8,7 +8,8 @@
 #include <fstream>
 #include <set>
 #include <sstream>
-#include <string>
+
+#include "common/hash.h"
 
 namespace tributary {
 namespace {
@@ -445,6 +446,29 @@ bool ClusterConfig::GetMillis(const std::string& key,
     }
     *out = std::chrono::milliseconds(ms);
     return true;
+}
+
+uint32_t ConfigFingerprint(const ClusterConfig& config) {
+    // Lambda for getting standardized config string
+    std::string text;
+    auto node = [&text](const char* type, const NodeAddress& n) {
+        text += std::string(type) + " " + std::to_string(n.id) + " " + n.host +
+                " " + std::to_string(n.port) + "\n";
+    };
+
+    node("controller", config.controller);
+    for (const NodeAddress& b : config.brokers) {
+        node("broker", b);
+    }
+
+    // Almost went overboard trying to configure topics to work with the above
+    // lambda - this is much easier.
+    for (const TopicConfig& t : config.topics) {
+        text += "topic " + t.name + " " + std::to_string(t.partitions) + " " +
+                std::to_string(t.replication_factor) + "\n";
+    }
+
+    return Fnv1a32(text);
 }
 
 }  // namespace tributary
