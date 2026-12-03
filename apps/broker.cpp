@@ -83,6 +83,10 @@ int main(int argc, char** argv) {
                           &options.hw_checkpoint_interval, &error) ||
         !config.GetMillis("replica_fetch_wait_ms", options.fetcher.max_wait,
                           &options.fetcher.max_wait, &error) ||
+        !config.GetMillis("heartbeat_interval_ms", options.heartbeat_interval,
+                          &options.heartbeat_interval, &error) ||
+        !config.GetMillis("session_timeout_ms", options.session_timeout,
+                          &options.session_timeout, &error) ||
         !config.GetInt("replica_fetch_max_bytes",
                        options.fetcher.max_bytes_per_partition,
                        &fetch_max_bytes, &error)) {
@@ -136,5 +140,10 @@ int main(int argc, char** argv) {
     // a signal, wake the signal thread so it can be joined.
     pthread_kill(signal_thread.native_handle(), SIGTERM);
     signal_thread.join();
+
+    if (!broker.fatal_error().empty()) {
+        return Fail(broker.fatal_error());
+    }
+
     return 0;
 }
