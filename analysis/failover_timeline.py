@@ -1,26 +1,38 @@
 #!/usr/bin/env python3
-"""Timeline of one leader failover, from a run directory.
+"""Timeline of leader failovers, from a run directory.
 
     python3 analysis/failover_timeline.py RUN_DIR KILL_US BROKER [TOPIC] [PARTITION]
+    python3 analysis/failover_timeline.py RUN_DIR --kills FILE [TOPIC] [PARTITION]
 
 RUN_DIR holds lat.csv (from loadgen --latency-out) and logs/ (from
 cluster.sh collect). KILL_US is when the broker was killed, in wall-clock
-microseconds (date +%s%6N just before the kill). BROKER is the killed
-broker's id; TOPIC and PARTITION (default orders 0) a partition it led.
+microseconds: the number at the end of "cluster.sh kill"'s output line,
+which is read on the broker's own host just before the signal. BROKER is
+the killed broker's id. TOPIC (default orders) is the topic loadgen wrote
+to; PARTITION (default 0) the partition whose election is shown step by
+step.
 
-Prints, relative to the kill:
+With --kills, FILE has one "KILL_US BROKER" line per kill, in order, and
+each failover is reported up to the next kill, so a later kill's delays
+aren't blamed on an earlier one.
+
+For each kill, relative to the kill:
   - when the controller declared the broker dead (broker_expired)
-  - when it elected a new leader for the partition (leader_elected)
-  - when the new leader started serving (became_leader)
-  - when the partition first acknowledged a write again
-  - the longest wait any batch to that partition saw (what a producer felt)
-and how many batches to it failed.
+  - for PARTITION, if the broker led it: when a new leader was elected
+    (leader_elected), started serving (became_leader), and first
+    acknowledged a write again
+  - across every TOPIC partition the broker led (those whose leadership
+    moved off it): when the last of them acknowledged a write again (how
+    long some of the topic couldn't take writes), the longest wait any
+    batch to them saw (what a producer felt), and the batches that failed,
+    by error
 
 Times come from different machines' clocks (NTP-synchronised on Khoury,
 usually to within a millisecond or two), so treat sub-10 ms differences
 with suspicion.
 """
 
+import collections
 import csv
 import glob
 import json
@@ -28,58 +40,139 @@ import os
 import sys
 
 
-def main():
-    if len(sys.argv) < 4:
-        print(__doc__)
-        sys.exit(2)
-    run, kill, broker = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
-    topic = sys.argv[4] if len(sys.argv) > 4 else "orders"
-    partition = int(sys.argv[5]) if len(sys.argv) > 5 else 0
+def usage(message=None):
+    if message:
+        print(f"failover_timeline.py: {message}", file=sys.stderr)
+    print(__doc__, file=sys.stderr)
+    sys.exit(2)
 
+
+def as_int(text, what):
+    try:
+        return int(text)
+    except ValueError:
+        hint = ""
+        if text in ("running", "killed", "stopped"):
+            hint = (" (that's the last word of a cluster.sh line without a time:"
+                    " was the broker already down, or a different one killed?)")
+        usage(f"{what} must be a number, got '{text}'{hint}")
+
+
+def load_events(run):
     events = []
-    for path in glob.glob(os.path.join(run, "logs", "*.log")):
+    paths = glob.glob(os.path.join(run, "logs", "*.log"))
+    if not paths:
+        usage(f"no logs in {os.path.join(run, 'logs')} (run cluster.sh collect CONFIG RUN_DIR/logs)")
+    for path in paths:
         with open(path) as f:
             for line in f:
                 if line.strip():
                     events.append(json.loads(line))
+    return events
+
+
+def load_batches(run):
+    path = os.path.join(run, "lat.csv")
+    if not os.path.exists(path):
+        usage(f"no {path} (run loadgen with --latency-out RUN_DIR/lat.csv)")
+    with open(path) as f:
+        return [(int(r["partition"]), int(r["send_us"]), int(r["latency_us"]), r["error"])
+                for r in csv.DictReader(f)]
+
+
+def report(events, batches, kill, broker, end, topic, partition):
+    def in_window(e, event):
+        return e.get("event") == event and kill <= e["ts_us"] < end
 
     def first(event, **match):
         times = [e["ts_us"] for e in events
-                 if e.get("event") == event and e["ts_us"] >= kill
-                 and all(e.get(k) == v for k, v in match.items())]
+                 if in_window(e, event) and all(e.get(k) == v for k, v in match.items())]
         return min(times) if times else None
-
-    expired = first("broker_expired", broker=broker)
-    elected = first("leader_elected", topic=topic, partition=partition)
-    serving = first("became_leader", topic=topic, partition=partition)
-    new_leader = next((e.get("leader") for e in events
-                       if e.get("event") == "leader_elected" and e["ts_us"] == elected), None)
-
-    acked_after, longest, failed = None, 0, 0
-    with open(os.path.join(run, "lat.csv")) as f:
-        for row in csv.DictReader(f):
-            if row["partition"] != str(partition):
-                continue
-            sent, latency = int(row["send_us"]), int(row["latency_us"])
-            done = sent + latency
-            if done < kill:
-                continue
-            longest = max(longest, latency)
-            if row["error"] != "NONE":
-                failed += 1
-            elif serving is not None and done >= serving:
-                acked_after = done if acked_after is None else min(acked_after, done)
 
     def ms(t):
         return "never" if t is None else f"{(t - kill) / 1000:8.1f} ms"
 
-    print(f"failover of {topic}-{partition}: broker {broker} killed, "
-          f"new leader {new_leader if new_leader is not None else '?'}")
-    print(f"  declared dead      {ms(expired)}")
-    print(f"  new leader elected {ms(elected)}")
-    print(f"  new leader serving {ms(serving)}")
-    print(f"  first write acked  {ms(acked_after)}")
-    print(f"  longest batch wait {longest / 1000:8.1f} ms   failed batches: {failed}")
+    expired = first("broker_expired", broker=broker)
+    # The partitions of TOPIC this broker led: their leadership moved off it.
+    moved = {}
+    for e in events:
+        if (in_window(e, "leader_elected") and e.get("previous_leader") == broker
+                and e.get("topic") == topic):
+            moved.setdefault(e["partition"], e)
+    serving = {}
+    for p, e in moved.items():
+        serving[p] = first("became_leader", topic=topic, partition=p) if e["leader"] >= 0 else None
+
+    # Batches finishing after the kill and sent before the next one.
+    first_ack = {}
+    longest, failed, any_after = 0, collections.Counter(), False
+    for p, sent, latency, error in batches:
+        done = sent + latency
+        if done < kill or sent >= end:
+            continue
+        any_after = True
+        if p not in moved:
+            continue
+        longest = max(longest, latency)
+        if error != "NONE":
+            failed[error] += 1
+        elif serving.get(p) is not None and done >= serving[p]:
+            first_ack[p] = min(first_ack.get(p, done), done)
+
+    print(f"broker {broker} killed: declared dead {ms(expired).strip()}")
+    if partition in moved:
+        e = moved[partition]
+        leader = e["leader"] if e["leader"] >= 0 else "none (offline)"
+        print(f"  {topic}-{partition}: new leader {leader}")
+        print(f"    new leader elected {ms(e['ts_us'])}")
+        print(f"    new leader serving {ms(serving[partition])}")
+        print(f"    first write acked  {ms(first_ack.get(partition))}")
+    else:
+        print(f"  {topic}-{partition}: not led by broker {broker}; no election")
+    if not moved:
+        print(f"  broker {broker} led no {topic} partitions")
+        return
+    names = ",".join(str(p) for p in sorted(moved))
+    all_back = None
+    if all(p in first_ack for p in moved):
+        all_back = max(first_ack.values())
+    print(f"  all {len(moved)} partitions it led ({topic} {names}):")
+    print(f"    writes acked again {ms(all_back)}")
+    failures = ", ".join(f"{k}={v}" for k, v in sorted(failed.items())) or "none"
+    print(f"    longest batch wait {longest / 1000:8.1f} ms   failed batches: {failures}")
+    if not any_after:
+        print("    (no batches finished after the kill: had the load already ended?)")
+
+
+def main():
+    args = sys.argv[1:]
+    if len(args) >= 3 and args[1] == "--kills":
+        run, kills_file, rest = args[0], args[2], args[3:]
+        kills = []
+        with open(kills_file) as f:
+            for n, line in enumerate(f, 1):
+                fields = line.split()
+                if not fields:
+                    continue
+                if len(fields) != 2:
+                    usage(f"{kills_file} line {n}: expected 'KILL_US BROKER', got '{line.strip()}'")
+                kills.append((as_int(fields[0], f"{kills_file} line {n}: KILL_US"),
+                              as_int(fields[1], f"{kills_file} line {n}: BROKER")))
+    elif len(args) >= 3:
+        run, rest = args[0], args[3:]
+        kills = [(as_int(args[1], "KILL_US"), as_int(args[2], "BROKER"))]
+    else:
+        usage()
+    topic = rest[0] if len(rest) > 0 else "orders"
+    partition = as_int(rest[1], "PARTITION") if len(rest) > 1 else 0
+
+    events, batches = load_events(run), load_batches(run)
+    kills.sort()
+    for i, (kill, broker) in enumerate(kills):
+        end = kills[i + 1][0] if i + 1 < len(kills) else float("inf")
+        if i:
+            print()
+        report(events, batches, kill, broker, end, topic, partition)
 
 
 if __name__ == "__main__":
