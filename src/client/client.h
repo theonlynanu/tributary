@@ -68,6 +68,9 @@ class Client {
         int32_t max_bytes = 1024 * 1024);
 
    private:
+    /** Returns whether the cached metadata knows this partition */
+    bool KnownPartition(const std::string& topic, int32_t partition);
+
     /** Gets the leader of a partition from cached metadata, or -1. */
     int32_t LeaderOf(const std::string& topic, int32_t partition) const;
 
@@ -90,6 +93,7 @@ class Client {
     std::map<int32_t, Socket> connections_;
     int32_t next_correlation_id_ = 1;
     uint32_t round_robin_ = 0;
+    size_t metadata_refreshes_ = 0;  // picks the broker to ask first
 };
 
 }  // namespace tributary

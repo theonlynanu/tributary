@@ -1,14 +1,24 @@
 #include "client.h"
 
+#include <thread>
 #include <utility>
 
 #include "common/hash.h"
 #include "net/connect.h"
-#include "protocol/error_code.h"
-#include "protocol/messages.h"
 #include "protocol/rpc.h"
 
 namespace tributary {
+namespace {
+
+constexpr std::chrono::milliseconds kRetryBackoff(100);
+
+// Errors a leadership change explains
+bool Retriable(ErrorCode e) {
+    return e == ErrorCode::kNotLeader || e == ErrorCode::kFencedEpoch ||
+           e == ErrorCode::kUnknownServerError;
+}
+
+}  // namespace
 
 Client::Client(ClusterConfig config, std::chrono::milliseconds timeout)
     : config_(std::move(config)), timeout_(timeout) {}
@@ -16,15 +26,12 @@ Client::Client(ClusterConfig config, std::chrono::milliseconds timeout)
 template <typename Req, typename Resp>
 bool Client::CallBroker(int32_t broker_id, const Req& request, Resp* response) {
     Socket* socket = ConnectionTo(broker_id);
-
     if (!socket) return false;
-
     if (Call(*socket, next_correlation_id_++, request, response) !=
         CallStatus::kOk) {
-        connections_.erase(broker_id);
+        connections_.erase(broker_id);  // closes, next call reconnects
         return false;
     }
-
     return true;
 }
 
@@ -36,7 +43,6 @@ Socket* Client::ConnectionTo(int32_t broker_id) {
     // Get address from metadata cache if present, otherwise from config
     std::string host;
     uint16_t port = 0;
-
     for (const BrokerInfo& b : metadata_.brokers) {
         if (b.broker_id == broker_id) {
             host = b.host;
@@ -63,7 +69,13 @@ Socket* Client::ConnectionTo(int32_t broker_id) {
 
 bool Client::RefreshMetadata(std::string* error) {
     MetadataRequest request;  // if empty, do every topic
-    for (const NodeAddress& b : config_.brokers) {
+
+    // start with different broker each time so stale tables don't keep sending
+    // refreshes to the wrong leader
+    const size_t n = config_.brokers.size();
+    const size_t start = metadata_refreshes_++ % n;
+    for (size_t i = 0; i < n; ++i) {
+        const NodeAddress& b = config_.brokers[(start + i) % n];
         MetadataResponse response;
         if (CallBroker(b.id, request, &response)) {
             metadata_ = std::move(response);
@@ -71,7 +83,6 @@ bool Client::RefreshMetadata(std::string* error) {
             return true;
         }
     }
-
     if (error) {
         *error = "no broker answered a metadata request";
     }
@@ -109,6 +120,11 @@ int32_t Client::LeaderOf(const std::string& topic, int32_t partition) const {
     return -1;
 }
 
+bool Client::KnownPartition(const std::string& topic, int32_t partition) {
+    const int32_t count = PartitionCount(topic);
+    return partition >= 0 && partition < count;
+}
+
 ProduceResult Client::Produce(const std::string& topic, int32_t partition,
                               const std::vector<Record>& records,
                               int16_t acks) {
@@ -126,34 +142,34 @@ ProduceResult Client::Produce(const std::string& topic, int32_t partition,
         return failed;
     }
 
-    // Two attempts: second is after refreshing metadata in case the leader
-    // moved or the connection has gone stale
-    for (int attempt = 0; attempt < 2; attempt++) {
-        if (attempt > 0 || !have_metadata_) {
-            RefreshMetadata();
-        }
-
+    const auto deadline = std::chrono::steady_clock::now() + timeout_;
+    bool refresh = !have_metadata_;
+    while (true) {
+        if (refresh) RefreshMetadata();
         const int32_t leader = LeaderOf(topic, partition);
         if (leader < 0) {
-            failed.error = ErrorCode::kUnknownTopicOrPartition;
-            continue;
+            if (!KnownPartition(topic, partition)) {
+                failed.error = ErrorCode::kUnknownTopicOrPartition;
+                return failed;
+            }
+            failed.error =
+                ErrorCode::kNotLeader;  // offline or an election in progress
+        } else {
+            ProduceResponse response;
+            if (!CallBroker(leader, request, &response) ||
+                response.results.size() != 1) {
+                failed.error = ErrorCode::kUnknownServerError;
+            } else if (!Retriable(response.results[0].error)) {
+                return response.results[0];
+            } else {
+                failed.error = response.results[0].error;
+            }
         }
-
-        ProduceResponse response;
-        if (!CallBroker(leader, request, &response) ||
-            response.results.size() != 1) {
-            failed.error = ErrorCode::kUnknownServerError;
-            continue;
-        }
-
-        const ProduceResult& result = response.results[0];
-        if (result.error == ErrorCode::kNotLeader) {
-            failed.error = result.error;
-            continue;
-        }
-        return result;
+        if (std::chrono::steady_clock::now() + kRetryBackoff >= deadline)
+            return failed;
+        std::this_thread::sleep_for(kRetryBackoff);
+        refresh = true;
     }
-    return failed;
 }
 
 FetchResult Client::Fetch(const std::string& topic, int32_t partition,
@@ -170,57 +186,56 @@ FetchResult Client::Fetch(const std::string& topic, int32_t partition,
     request.min_bytes = 1;
     request.entries.push_back({topic, partition, offset, -1, max_bytes});
 
-    for (int attempt = 0; attempt < 2; attempt++) {
-        if (attempt > 0 || !have_metadata_) {
-            RefreshMetadata();
-        }
+    const auto deadline = std::chrono::steady_clock::now() + timeout_;
+    bool refresh = !have_metadata_;
+    while (true) {
+        if (refresh) RefreshMetadata();
         const int32_t leader = LeaderOf(topic, partition);
-
+        FetchResult result;
         if (leader < 0) {
-            failed.error = ErrorCode::kUnknownTopicOrPartition;
-            continue;
-        }
-
-        FetchResponse response;
-        if (!CallBroker(leader, request, &response) ||
-            response.results.size() != 1) {
-            failed.error = ErrorCode::kUnknownServerError;
-            continue;
-        }
-
-        FetchResult result = std::move(response.results[0]);
-        if (result.error == ErrorCode::kNotLeader) {
-            failed.error = result.error;
-            continue;
-        }
-
-        // Decode every batch, keeping records at or after the offset
-        size_t pos = 0;
-        while (result.error == ErrorCode::kNone &&
-               pos < result.batches.size()) {
-            BatchHeader h{};
-            std::vector<Record> decoded;
-
-            if (CheckBatch(result.batches.data() + pos,
-                           result.batches.size() - pos,
-                           &h) != BatchStatus::kOk ||
-                !DecodeRecords(result.batches.data() + pos, h.total_size(),
-                               &decoded)) {
-                result.error = ErrorCode::kCorruptMessage;
-                break;
+            if (!KnownPartition(topic, partition)) {
+                failed.error = ErrorCode::kUnknownTopicOrPartition;
+                return failed;
             }
-
-            for (Record& r : decoded) {
-                if (r.offset >= offset) {
-                    records->push_back(std::move(r));
+            failed.error = ErrorCode::kNotLeader;
+        } else {
+            FetchResponse response;
+            if (!CallBroker(leader, request, &response) ||
+                response.results.size() != 1) {
+                failed.error = ErrorCode::kUnknownServerError;
+            } else if (Retriable(response.results[0].error)) {
+                failed.error = response.results[0].error;
+            } else {
+                result = std::move(response.results[0]);
+                // Decode every batch, keeping records at or after offset
+                size_t pos = 0;
+                while (result.error == ErrorCode::kNone &&
+                       pos < result.batches.size()) {
+                    BatchHeader h{};
+                    std::vector<Record> decoded;
+                    if (CheckBatch(result.batches.data() + pos,
+                                   result.batches.size() - pos,
+                                   &h) != BatchStatus::kOk ||
+                        !DecodeRecords(result.batches.data() + pos,
+                                       h.total_size(), &decoded)) {
+                        result.error = ErrorCode::kCorruptMessage;
+                        break;
+                    }
+                    for (Record& r : decoded) {
+                        if (r.offset >= offset)
+                            records->push_back(std::move(r));
+                    }
+                    pos += h.total_size();
                 }
+                result.batches.clear();
+                return result;
             }
-            pos += h.total_size();
         }
-        result.batches.clear();
-        return result;
+        if (std::chrono::steady_clock::now() + kRetryBackoff >= deadline)
+            return failed;
+        std::this_thread::sleep_for(kRetryBackoff);
+        refresh = true;
     }
-    return failed;
 }
 
 }  // namespace tributary
