@@ -320,6 +320,44 @@ void test_state_file_round_trip() {
     CHECK(restored.LiveBrokers() == V({1, 2, 3}));
 }
 
+void test_live_brokers_survive_controller_restart() {
+    // Brokers 1-3 registered; the controller restarts. Brokers 1 and 2
+    // heartbeat with the epochs they had: accepted, nothing changes. Broker
+    // 3 restarted meanwhile and registers again: treated as a restart, so
+    // its old leadership (t-2) moves on.
+    Fixture f;
+    const std::string text = f.s.Serialize();
+    CHECK(text.find("broker 1 " + std::to_string(f.epoch[1])) !=
+          std::string::npos);
+
+    const Clock::time_point t1 = f.t0 + milliseconds(100);
+    ClusterState restored(config(), t1);
+    std::string error;
+    CHECK(restored.Restore(text, &error));
+    const int64_t v = restored.version();
+    CHECK_EQ(restored.Heartbeat(1, f.epoch[1], t1), ErrorCode::kNone);
+    CHECK_EQ(restored.Heartbeat(2, f.epoch[2], t1), ErrorCode::kNone);
+    CHECK_EQ(restored.Heartbeat(2, f.epoch[1], t1),
+             ErrorCode::kUnknownBroker);  // not its epoch
+    CHECK_EQ(restored.version(), v);      // nothing changed
+    CHECK_EQ(restored.Find("t", 0)->leader_id, 1);
+
+    std::vector<ClusterState::Change> ch;
+    int64_t e3 = 0;
+    CHECK_EQ(restored.Register(3, t1, &e3, &ch), ErrorCode::kNone);
+    CHECK_EQ(restored.Find("t", 2)->leader_id, 1);  // [3,1,2]: 1 takes over
+    CHECK_EQ(restored.Find("t", 2)->leader_epoch, 1);
+    CHECK_EQ(restored.Heartbeat(3, f.epoch[3], t1),
+             ErrorCode::kUnknownBroker);  // old life
+
+    // A restored broker that never comes back still expires.
+    ClusterState again(config(), t1);
+    CHECK(again.Restore(text, &error));
+    std::vector<int32_t> dead =
+        again.ExpireSessions(t1 + milliseconds(3100), kSession, &ch);
+    CHECK(dead == V({1, 2, 3}));
+}
+
 void test_state_file_rejects_bad_text() {
     ClusterState s(config(), Clock::now());
     const int64_t v = s.version();
@@ -339,6 +377,8 @@ void test_state_file_rejects_bad_text() {
     CHECK(!s.Restore(
         "tributary-controller-state 1\nversion 3\npartition t 0 x 0 0 1\n",
         &error));
+    CHECK(!s.Restore("tributary-controller-state 1\nversion 3\nbroker 9 4\n",
+                     &error));
     CHECK(
         !s.Restore("tributary-controller-state 1\nversion 3\nbogus\n", &error));
     CHECK_EQ(error, std::string("line 3: unknown line"));
@@ -367,6 +407,7 @@ int main() {
     tributary::test_alter_isr_rules();
     tributary::test_deposed_leader_cannot_change_isr();
     tributary::test_state_file_round_trip();
+    tributary::test_live_brokers_survive_controller_restart();
     tributary::test_state_file_rejects_bad_text();
     return tributary::ReportResults();
 }

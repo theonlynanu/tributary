@@ -294,6 +294,26 @@ void test_controller_restart_changes_nothing() {
     CHECK_EQ(client.Produce("orders", 1, {Rec("z")}).error, ErrorCode::kNone);
 }
 
+void test_long_controller_outage_recovers() {
+    // The controller is gone for longer than the session timeout: every
+    // broker fences itself (writes stop), and when it returns with nothing
+    // changed they take their partitions back, in the same epochs.
+    TestCluster c;
+    Client client(c.config());
+    CHECK_EQ(client.Produce("orders", 0, {Rec("before")}).error,
+             ErrorCode::kNone);
+    c.StopController();
+    CHECK(WaitUntil([&] { return !c.P(1, 0)->is_leader(); }, kTestSession * 3));
+    c.StartController();
+    CHECK(WaitUntil([&] { return c.P(1, 0)->is_leader(); }));
+    CHECK_EQ(c.P(1, 0)->leader_epoch(), 0);
+    CHECK_EQ(client.Produce("orders", 0, {Rec("after")}).error,
+             ErrorCode::kNone);
+    std::vector<Record> got;
+    client.Fetch("orders", 0, 0, &got, milliseconds(0));
+    CHECK_EQ(got.size(), size_t{2});
+}
+
 void test_config_mismatch_stops_the_broker() {
     TestCluster c;
     ClusterConfig other = c.config();
@@ -319,6 +339,7 @@ int main() {
     tributary::test_no_acknowledged_write_lost_across_failovers();
     tributary::test_cut_off_leader_cannot_commit();
     tributary::test_controller_restart_changes_nothing();
+    tributary::test_long_controller_outage_recovers();
     tributary::test_config_mismatch_stops_the_broker();
     return tributary::ReportResults();
 }
