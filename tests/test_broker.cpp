@@ -14,6 +14,7 @@
 
 #include "broker/broker.h"
 #include "client/client.h"
+#include "cluster_util.h"
 #include "common/assignment.h"
 #include "common/hash.h"
 #include "common/log.h"
@@ -34,43 +35,70 @@ namespace {
 using std::chrono::milliseconds;
 using Clock = std::chrono::steady_clock;
 
-// A cluster config for tests: brokers 1..n on localhost, data in `dir`.
+// A cluster config for tests: a controller and brokers 1..n on localhost,
+// on ports free right now, data in `dir`.
 ClusterConfig test_config(const std::string& dir, int brokers,
                           std::vector<TopicConfig> topics) {
+    const std::vector<uint16_t> ports = FreePorts(brokers + 1);
     ClusterConfig cfg;
-    cfg.controller = {0, "localhost", 1};
+    cfg.controller = {0, "127.0.0.1", ports[0]};
     for (int i = 1; i <= brokers; ++i) {
-        cfg.brokers.push_back({i, "localhost", static_cast<uint16_t>(1)});
+        cfg.brokers.push_back({i, "127.0.0.1", ports[static_cast<size_t>(i)]});
     }
     cfg.data_dir = dir;
     cfg.topics = std::move(topics);
     return cfg;
 }
 
-// A broker running on its own thread, stopped and joined on destruction.
+// A broker running on its own thread, with a controller to give it its
+// roles, both stopped and joined on destruction. Ready once every partition
+// it holds has a role.
 class RunningBroker {
    public:
     RunningBroker(const ClusterConfig& cfg, int32_t id) {
-        BrokerOptions opts;
-        opts.listen_port = 0;  // any free port
-        broker_ = std::make_unique<Broker>(cfg, id, opts);
+        ControllerOptions co;
+        co.session_timeout = std::chrono::milliseconds(3000);
+        controller_ = std::make_unique<Controller>(cfg, co);
         std::string error;
+        if (!controller_->Start(&error)) {
+            std::cout << "  controller Start failed: " << error << "\n";
+            return;
+        }
+        controller_thread_ = std::thread([this] { controller_->Run(); });
+
+        BrokerOptions opts;
+        opts.heartbeat_interval = milliseconds(50);
+        broker_ = std::make_unique<Broker>(cfg, id, opts);
         ok_ = broker_->Start(&error);
         if (!ok_) {
             std::cout << "  Start failed: " << error << "\n";
             return;
         }
         thread_ = std::thread([this] { broker_->Run(); });
+        Broker* b = broker_.get();
+        WaitUntil([&cfg, b] {
+            for (const TopicConfig& t : cfg.topics) {
+                for (int32_t p = 0; p < t.partitions; ++p) {
+                    Partition* x = b->FindPartition(t.name, p);
+                    if (x && x->role() == Partition::Role::kNone) return false;
+                }
+            }
+            return true;
+        });
     }
     ~RunningBroker() {
-        broker_->Stop();
+        if (broker_) broker_->Stop();
         if (thread_.joinable()) thread_.join();
+        if (controller_) controller_->Stop();
+        if (controller_thread_.joinable()) controller_thread_.join();
     }
     bool ok() const { return ok_; }
     Broker& broker() { return *broker_; }
     uint16_t port() const { return broker_->port(); }
 
    private:
+    std::unique_ptr<Controller> controller_;
+    std::thread controller_thread_;
     std::unique_ptr<Broker> broker_;
     std::thread thread_;
     bool ok_ = false;
@@ -344,7 +372,9 @@ void test_stop_ends_idle_and_waiting_connections() {
     Socket idle = ConnectTo("127.0.0.1", b->port(), milliseconds(2000));
     std::atomic<bool> fetch_returned{false};
     std::thread waiter([&] {
-        Client c(view);
+        // A 1 s client timeout: once the broker is gone the client retries
+        // (it can't tell a stop from a failover) until its timeout.
+        Client c(view, milliseconds(1000));
         std::vector<Record> got;
         c.Fetch("orders", 0, 0, &got, milliseconds(30000));
         fetch_returned = true;
@@ -358,7 +388,7 @@ void test_stop_ends_idle_and_waiting_connections() {
         std::chrono::duration_cast<milliseconds>(Clock::now() - start).count();
 
     CHECK(fetch_returned.load());
-    CHECK(took < 2000);  // not 30 seconds
+    CHECK(took < 2500);  // the stop interrupted the 30 s wait
     std::vector<uint8_t> reply;
     CHECK(RecvFrame(idle, &reply) == IoStatus::kClosed);
 }

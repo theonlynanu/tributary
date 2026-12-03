@@ -1,7 +1,7 @@
-// End-to-end replication tests: three real brokers in one process, talking
-// over TCP on localhost, each with its own data directory. Stopping a
+// End-to-end replication tests: a controller and three real brokers in one
+// process (tests/cluster_util.h), talking over TCP on localhost. Stopping a
 // broker here looks to the others exactly like a crash: its connections
-// close and it stops fetching.
+// close and its heartbeats stop.
 //
 // Topic "orders" has 3 partitions on all 3 brokers. By the assignment
 // rotation, partition 0 is led by broker 1, partition 1 by broker 2, and
@@ -18,6 +18,7 @@
 
 #include "broker/broker.h"
 #include "client/client.h"
+#include "cluster_util.h"
 #include "common/log.h"
 #include "net/listener.h"
 #include "storage/file_io.h"
@@ -34,106 +35,15 @@ namespace {
 
 using std::chrono::milliseconds;
 using Clock = std::chrono::steady_clock;
+using Cluster = TestCluster;
 
-const milliseconds kLag(400);
+const milliseconds kLag = kTestLag;
 
-// Ports nobody is using right now: bind port 0, note what the kernel
-// chose, and let go. (Another program could grab one before a broker
-// binds it, but on a test machine that's vanishingly unlikely.)
-std::vector<uint16_t> free_ports(int n) {
-    std::vector<std::unique_ptr<Listener>> held;
-    std::vector<uint16_t> ports;
-    for (int i = 0; i < n; ++i) {
-        held.push_back(Listener::Listen(0));
-        ports.push_back(held.back()->port());
-    }
-    return ports;
-}
-
-// Polls `cond` every 10 ms for up to `limit`.
 bool wait_until(const std::function<bool()>& cond,
                 milliseconds limit = milliseconds(5000)) {
-    const Clock::time_point deadline = Clock::now() + limit;
-    while (Clock::now() < deadline) {
-        if (cond()) return true;
-        std::this_thread::sleep_for(milliseconds(10));
-    }
-    return cond();
+    return WaitUntil(cond, limit);
 }
-
-Record rec(const std::string& value) {
-    Record r;
-    r.value = value;
-    return r;
-}
-
-// Three brokers sharing one config, each startable and stoppable.
-class Cluster {
-   public:
-    Cluster() {
-        const std::vector<uint16_t> ports = free_ports(3);
-        config_.controller = {0, "127.0.0.1", 1};
-        for (int i = 0; i < 3; ++i)
-            config_.brokers.push_back({i + 1, "127.0.0.1", ports[i]});
-        config_.data_dir = dir_.path();
-        config_.topics = {{"orders", 3, 3}, {"solo", 1, 1}};
-        for (int id = 1; id <= 3; ++id) StartBroker(id);
-    }
-    ~Cluster() {
-        for (int id = 1; id <= 3; ++id) StopBroker(id);
-    }
-
-    void StartBroker(int id) {
-        BrokerOptions o;
-        o.min_insync_replicas = 2;
-        o.replica_lag_max = kLag;
-        o.hw_checkpoint_interval = milliseconds(100);
-        o.fetcher.max_wait = milliseconds(100);
-        o.fetcher.retry_backoff = milliseconds(50);
-        o.fetcher.connect_timeout = milliseconds(500);
-        Slot& s = slots_[id - 1];
-        s.broker = std::make_unique<Broker>(config_, id, o);
-        std::string error;
-        if (!s.broker->Start(&error)) {
-            std::cout << "  broker " << id << " failed to start: " << error
-                      << "\n";
-            s.broker.reset();
-            return;
-        }
-        Broker* b = s.broker.get();
-        s.thread = std::thread([b] { b->Run(); });
-    }
-
-    void StopBroker(int id) {
-        Slot& s = slots_[id - 1];
-        if (!s.broker) return;
-        s.broker->Stop();
-        s.thread.join();
-        s.broker.reset();
-    }
-
-    Partition* P(int broker_id, int32_t partition,
-                 const std::string& topic = "orders") {
-        Broker* b = slots_[broker_id - 1].broker.get();
-        return b ? b->FindPartition(topic, partition) : nullptr;
-    }
-
-    std::string SegmentPath(int broker_id, int32_t partition) const {
-        return config_.PartitionDir(broker_id, "orders", partition) +
-               "/00000000000000000000.log";
-    }
-
-    const ClusterConfig& config() const { return config_; }
-
-   private:
-    struct Slot {
-        std::unique_ptr<Broker> broker;
-        std::thread thread;
-    };
-    TempDir dir_;
-    ClusterConfig config_;
-    Slot slots_[3];
-};
+Record rec(const std::string& value) { return Rec(value); }
 
 // ---------------------------------------------------------------------------
 
@@ -279,9 +189,11 @@ void test_high_watermarks_survive_restart() {
 
     c.StopBroker(3);  // a follower of partition 1 (led by broker 2)
     c.StartBroker(3);
+    // Reopened with its saved HW, and nothing to truncate when it follows.
     CHECK_EQ(c.P(3, 1)->high_watermark(), int64_t{4});
+    CHECK(wait_until(
+        [&] { return c.P(3, 1)->role() == Partition::Role::kFollower; }));
     CHECK_EQ(c.P(3, 1)->log_end_offset(), int64_t{4});
-    CHECK_EQ(c.P(3, 1)->open_info().truncated_to_hw_records, int64_t{0});
 }
 
 void test_stop_is_prompt_with_fetchers_running() {
