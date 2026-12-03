@@ -26,6 +26,10 @@ For each kill, relative to the kill:
     long some of the topic couldn't take writes), the longest wait any
     batch to them saw (what a producer felt), and the batches that failed,
     by error
+  - across every TOPIC partition it was an in-sync replica of, led or
+    followed: the longest batch wait and the failed batches. acks=all
+    writes to a partition it only followed stall too, until the controller
+    takes it out of the ISR
 
 Times come from different machines' clocks (NTP-synchronised on Khoury,
 usually to within a millisecond or two), so treat sub-10 ms differences
@@ -99,18 +103,34 @@ def report(events, batches, kill, broker, end, topic, partition):
         if (in_window(e, "leader_elected") and e.get("previous_leader") == broker
                 and e.get("topic") == topic):
             moved.setdefault(e["partition"], e)
+    # Every partition of TOPIC it was an in-sync replica of: led, or followed.
+    # acks=all writes to a partition it followed also wait, until it is
+    # taken out of the ISR (by the controller when it declares the broker
+    # dead, or earlier by the leader if the lag limit is shorter).
+    in_isr = set(moved)
+    for e in events:
+        if in_window(e, "isr_changed") and e.get("topic") == topic:
+            before = str(e.get("previous_isr", "")).split(",")
+            after = str(e.get("isr", "")).split(",")
+            if str(broker) in before and str(broker) not in after:
+                in_isr.add(e["partition"])
     serving = {}
     for p, e in moved.items():
         serving[p] = first("became_leader", topic=topic, partition=p) if e["leader"] >= 0 else None
 
     # Batches finishing after the kill and sent before the next one.
     first_ack = {}
-    longest, failed, any_after = 0, collections.Counter(), False
+    longest, longest_any, any_after = 0, 0, False
+    failed, failed_any = collections.Counter(), collections.Counter()
     for p, sent, latency, error in batches:
         done = sent + latency
         if done < kill or sent >= end:
             continue
         any_after = True
+        if p in in_isr:
+            longest_any = max(longest_any, latency)
+            if error != "NONE":
+                failed_any[error] += 1
         if p not in moved:
             continue
         longest = max(longest, latency)
@@ -140,6 +160,10 @@ def report(events, batches, kill, broker, end, topic, partition):
     print(f"    writes acked again {ms(all_back)}")
     failures = ", ".join(f"{k}={v}" for k, v in sorted(failed.items())) or "none"
     print(f"    longest batch wait {longest / 1000:8.1f} ms   failed batches: {failures}")
+    names = ",".join(str(p) for p in sorted(in_isr))
+    failures = ", ".join(f"{k}={v}" for k, v in sorted(failed_any.items())) or "none"
+    print(f"  all {len(in_isr)} partitions it was in the ISR of ({topic} {names}):")
+    print(f"    longest batch wait {longest_any / 1000:8.1f} ms   failed batches: {failures}")
     if not any_after:
         print("    (no batches finished after the kill: had the load already ended?)")
 
