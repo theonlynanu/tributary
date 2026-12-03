@@ -4,13 +4,8 @@
 #include <charconv>
 #include <set>
 #include <sstream>
-#include <string>
-#include <vector>
 
 #include "common/assignment.h"
-#include "common/config.h"
-#include "protocol/error_code.h"
-#include "protocol/messages.h"
 
 namespace tributary {
 namespace {
@@ -170,7 +165,9 @@ ErrorCode ClusterState::Register(int32_t id, Clock::time_point now,
 
     // Re-registration means broker restarted or lost its session, and its prior
     // role has to be filled
-    if (it->second.liveness == Liveness::kRegistered) {
+    if (it->second.liveness == Liveness::kRegistered ||
+        (it->second.liveness == Liveness::kGrace &&
+         it->second.broker_epoch >= 0)) {
         OnDeaths({id}, changes);
     }
 
@@ -184,15 +181,26 @@ ErrorCode ClusterState::Register(int32_t id, Clock::time_point now,
     return ErrorCode::kNone;
 }
 
+bool ClusterState::Authenticate(int32_t id, int64_t broker_epoch) {
+    const auto it = brokers_.find(id);
+    if (it == brokers_.end() || broker_epoch < 0 ||
+        it->second.broker_epoch != broker_epoch) {
+        return false;
+    }
+    if (it->second.liveness == Liveness::kRegistered) return true;
+    // In its grace period with the epoch from the state file, broker is
+    // registered before a controller restart and still the same life
+    if (it->second.liveness == Liveness::kGrace) {
+        it->second.liveness = Liveness::kRegistered;
+        return true;
+    }
+    return false;  // declared dead
+}
+
 ErrorCode ClusterState::Heartbeat(int32_t id, int64_t broker_epoch,
                                   Clock::time_point now) {
-    const auto it = brokers_.find(id);
-    if (it == brokers_.end() || it->second.liveness != Liveness::kRegistered ||
-        it->second.broker_epoch != broker_epoch) {
-        return ErrorCode::kUnknownBroker;
-    }
-
-    it->second.last_seen = now;
+    if (!Authenticate(id, broker_epoch)) return ErrorCode::kUnknownBroker;
+    brokers_[id].last_seen = now;
     return ErrorCode::kNone;
 }
 
@@ -223,8 +231,8 @@ ErrorCode ClusterState::AlterIsr(const AlterIsrRequest& request,
         *state = it->second;
     }
 
-    if (b == brokers_.end() || b->second.liveness != Liveness::kRegistered ||
-        b->second.broker_epoch != request.broker_epoch) {
+    if (b == brokers_.end() ||
+        !Authenticate(request.broker_id, request.broker_epoch)) {
         return ErrorCode::kUnknownBroker;
     }
 
@@ -298,6 +306,16 @@ std::vector<int32_t> ClusterState::LiveBrokers() const {
 std::string ClusterState::Serialize() const {
     std::string out = std::string(kStateHeader) + "\n";
     out += "version " + std::to_string(version_) + "\n";
+
+    // Live broker epochs, so that after a controller restart they can carry on
+    // without requiring re-registration
+    for (const auto& entry : brokers_) {
+        if (entry.second.liveness == Liveness::kRegistered) {
+            out += "broker " + std::to_string(entry.first) + " " +
+                   std::to_string(entry.second.broker_epoch) + "\n";
+        }
+    }
+
     for (const LeaderAndIsr& p : Partitions()) {
         out += "partition " + p.topic + " " + std::to_string(p.partition) +
                " " + std::to_string(p.leader_id) + " " +
@@ -322,6 +340,7 @@ bool ClusterState::Restore(const std::string& text, std::string* error) {
     }
 
     std::map<Key, LeaderAndIsr> restored = partitions_;
+    std::map<int32_t, int64_t> epochs;
     int64_t version = -1;
     int line_number = 1;
 
@@ -340,6 +359,15 @@ bool ClusterState::Restore(const std::string& text, std::string* error) {
             if (!(words >> v) || !ParseInt(v, &version) || version < 0) {
                 return fail(where + "bad version");
             }
+        } else if (type == "broker") {
+            std::string id, epoch;
+            int64_t id_i = 0, epoch_i = 0;
+            if (!(words >> id >> epoch) || !ParseInt(id, &id_i) ||
+                !ParseInt(epoch, &epoch_i) || epoch_i < 0 ||
+                brokers_.count(static_cast<int32_t>(id_i)) == 0) {
+                return fail(where + "bad broker line");
+            }
+            epochs[static_cast<int32_t>(id_i)] = epoch_i;
         } else if (type == "partition") {
             std::string topic, p, leader, epoch, isr_version, isr;
             int64_t p_i = 0, leader_i = 0, epoch_i = 0, version_i = 0;
@@ -385,6 +413,9 @@ bool ClusterState::Restore(const std::string& text, std::string* error) {
     }
 
     partitions_ = std::move(restored);
+    for (const auto& entry : epochs) {
+        brokers_[entry.first].broker_epoch = entry.second;  // still in grace
+    }
 
     // Bump past anything from before the restart
     version_ = version + 1;

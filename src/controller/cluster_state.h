@@ -71,7 +71,8 @@ class ClusterState {
      * Applies an ISR alteration request if allowed. *state receives the updated
      * row.
      *
-     * Leaves *state unchanged if there is an error (return value is not kNone).
+     * Gives *state the current row if there is an error (return value is not
+     * kNone).
      */
     ErrorCode AlterIsr(const AlterIsrRequest& request, LeaderAndIsr* state,
                        std::vector<Change>* changes);
@@ -88,8 +89,8 @@ class ClusterState {
     bool IsLive(int32_t id) const;
 
     /**
-     * Gets the partition table as text, including the ISR but not including
-     * broker liveness.
+     * Gets the partition table as text, including the ISR and epochs of live
+     * brokers
      *
      * Primarily for controller's state file.
      */
@@ -123,10 +124,16 @@ class ClusterState {
      * Handling of broker deaths. Takes a list of dead brokers and updates the
      * partition table.
      *
-     * A partition with all dead brokers will be marked online (leader = -1).
+     * A partition with all dead brokers will be marked offline (leader = -1).
      */
     void OnDeaths(const std::vector<int32_t>& ids,
                   std::vector<Change>* changes);
+
+    /**
+     * Returns whether broker with id is alive with this epoch. Promotes a
+     * broker restored from state file to registered.
+     */
+    bool Authenticate(int32_t id, int64_t broker_epoch);
 
     /**
      * Brings back partitions when a broker returns. Gives each offline
@@ -152,4 +159,4 @@ class ClusterState {
     int64_t version_ = 0;
 };
 
-};  // namespace tributary
+}  // namespace tributary

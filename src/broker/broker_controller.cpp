@@ -93,6 +93,8 @@ void Broker::TalkToController() {
         if (!fenced && Clock::now() - last_contact > options_.session_timeout) {
             FenceSelf("no heartbeat for a session timeout");
             fenced = true;
+            known_version =
+                -1;  // ask for the whole table on the next heartbeat
         }
         if (controller_paused_) continue;
 
