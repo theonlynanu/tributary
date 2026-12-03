@@ -209,7 +209,15 @@ class Partition {
 
         // when the leader last answered this follower
         Clock::time_point last_fetch;
+
+        // If it is outside the ISR and hasn't fetched since
+        bool needs_fetch_to_rejoin = false;
     };
+
+    /**
+     * Returns whether follower f may join/rejoin the ISR. Caller holds mu_.
+     */
+    bool CanJoinIsrLocked(const FollowerState& f) const;
 
     Partition(std::string topic, int32_t index, std::string dir,
               int32_t local_id, std::vector<int32_t> replicas,
@@ -237,8 +245,13 @@ class Partition {
     int32_t saved_leader_epoch_ = -1;
     OpenInfo open_info_;
     std::map<int32_t, FollowerState> followers_;  // leader only
-    std::set<int32_t> isr_;  // leader only; includes local_id_
+    std::set<int32_t> isr_;  // leader only, includes local_id_
     int32_t isr_version_ = -1;
+
+    // leader only. The LEO when this term began. System should guarantee
+    // records committed in previous terms are below this offset, and all
+    // followers should reach it to join the ISR, regardless of HW
+    int64_t term_start_offset_ = 0;
 };
 
 }  // namespace tributary
