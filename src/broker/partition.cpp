@@ -2,17 +2,8 @@
 
 #include <algorithm>
 #include <cerrno>
-#include <chrono>
-#include <cstdint>
-#include <memory>
-#include <mutex>
-#include <string>
 #include <utility>
 
-#include "protocol/error_code.h"
-#include "protocol/messages.h"
-#include "storage/partition_log.h"
-#include "storage/partition_state.h"
 #include "storage/record_batch.h"
 
 namespace tributary {
@@ -24,7 +15,7 @@ std::unique_ptr<Partition> Partition::Open(
     if (replicas.empty() || std::find(replicas.begin(), replicas.end(),
                                       local_id) == replicas.end()) {
         if (error) {
-            *error = "broker" + std::to_string(local_id) + " is not a replica";
+            *error = "broker " + std::to_string(local_id) + " is not a replica";
         }
         return nullptr;
     }
@@ -32,7 +23,6 @@ std::unique_ptr<Partition> Partition::Open(
     auto log = PartitionLog::Open(dir, options, error);
     if (!log) return nullptr;
 
-    // Read state file first
     PartitionState state;
     const StateStatus status = LoadPartitionState(dir, &state);
     if (status == StateStatus::kIoError) {
@@ -41,7 +31,6 @@ std::unique_ptr<Partition> Partition::Open(
         }
         return nullptr;
     }
-
     if (status != StateStatus::kOk) {
         state = PartitionState{};  // Missing or corrupt, HW set to 0
     }
@@ -50,29 +39,14 @@ std::unique_ptr<Partition> Partition::Open(
         new Partition(topic, index, dir, local_id, replicas, std::move(log)));
     p->open_info_.state_status = status;
     p->leader_epoch_ = state.leader_epoch;
-    p->saved_high_watermark_ =
-        status == StateStatus::kOk ? state.high_watermark : -1;
+    if (status == StateStatus::kOk) {
+        p->saved_high_watermark_ = state.high_watermark;
+        p->saved_leader_epoch_ = state.leader_epoch;
+    }
 
     // Saved HW cannot be above log end
-    const int64_t leo = p->log_->log_end_offset();
-    p->high_watermark_ =
-        std::min(std::max<int64_t>(state.high_watermark, 0), leo);
-
-    if (p->role_ == Role::kFollower && leo > p->high_watermark_) {
-        // Records past HW may not be committed. HW cannot split a batch.
-        if (!p->log_->TruncateTo(p->high_watermark_)) {
-            if (error) {
-                *error = dir + ": cannot truncate to high watermark " +
-                         std::to_string(p->high_watermark_);
-            }
-            return nullptr;
-        }
-        p->open_info_.truncated_to_hw_records = leo - p->high_watermark_;
-    }
-
-    if (p->role_ == Role::kLeader) {
-        p->AdvanceHighWatermarkLocked();  // no lock needed yet
-    }
+    p->high_watermark_ = std::min(std::max<int64_t>(state.high_watermark, 0),
+                                  p->log_->log_end_offset());
     return p;
 }
 
@@ -84,46 +58,115 @@ Partition::Partition(std::string topic, int32_t index, std::string dir,
       dir_(std::move(dir)),
       local_id_(local_id),
       replicas_(std::move(replicas)),
-      role_(replicas_.front() == local_id_ ? Role::kLeader : Role::kFollower),
-      leader_id_(replicas_.front()),
-      log_(std::move(log)) {
-    if (role_ != Role::kLeader) return;
+      log_(std::move(log)) {}
 
-    // New leaders assume replicas are in sync, and give each follower a full
-    // lag period to demonstrate.
-    const std::chrono::steady_clock::time_point now =
-        std::chrono::steady_clock::now();
+void Partition::BecomeLeader(int32_t leader_epoch,
+                             const std::vector<int32_t>& isr,
+                             int32_t isr_version, Clock::time_point now) {
+    std::lock_guard<std::mutex> lock(mu_);
+    const bool new_term =
+        role_ != Role::kLeader || leader_epoch != leader_epoch_;
+    role_ = Role::kLeader;
+    leader_id_ = local_id_;
+    leader_epoch_ = leader_epoch;
+    if (new_term) {
+        // log is kept whole, records above the HW from the previous term are
+        // committed once the followers have them.
+        followers_.clear();
+        for (int32_t id : replicas_) {
+            if (id == local_id_) continue;
+            FollowerState f;
+            f.last_caught_up = now;
+            f.last_fetch = now;
+            f.leader_leo_at_last_fetch = log_->log_end_offset();
+            followers_[id] = f;
+        }
+        isr_version_ = -1;  // so the controller's ISR below applies
+    }
+    if (isr_version > isr_version_) {
+        isr_ = std::set<int32_t>(isr.begin(), isr.end());
+        isr_.insert(
+            local_id_);  // the controller always includes the leader; be sure
+        isr_version_ = isr_version;
+    }
+    AdvanceHighWatermarkLocked();
+}
 
+int64_t Partition::BecomeFollower(int32_t leader_id, int32_t leader_epoch) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (role_ == Role::kFollower && leader_id_ == leader_id &&
+        leader_epoch_ == leader_epoch) {
+        return 0;
+    }
+    // Records above the HW may never have been committed, new leader will
+    // send the committed ones again. HW is always a batch boundary
+    const int64_t leo = log_->log_end_offset();
+    int64_t removed = 0;
+    if (leo > high_watermark_) {
+        if (!log_->TruncateTo(high_watermark_)) return -1;
+        removed = leo - high_watermark_;
+    }
+    role_ = Role::kFollower;
+    leader_id_ = leader_id;
+    leader_epoch_ = leader_epoch;
+    followers_.clear();
+    isr_.clear();
+    isr_version_ = -1;
+    return removed;
+}
+
+bool Partition::ApplyIsr(const std::vector<int32_t>& isr, int32_t isr_version) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (role_ != Role::kLeader || isr_version <= isr_version_) return false;
+    isr_ = std::set<int32_t>(isr.begin(), isr.end());
+    isr_.insert(local_id_);
+    isr_version_ = isr_version;
+    return AdvanceHighWatermarkLocked();
+}
+
+bool Partition::ProposedIsr(Clock::time_point now,
+                            std::chrono::milliseconds max_lag,
+                            std::vector<int32_t>* isr) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (role_ != Role::kLeader) return false;
+    std::vector<int32_t> proposed;
     for (int32_t id : replicas_) {
-        isr_.insert(id);
-        if (id == local_id) {
+        if (id == local_id_) {
+            proposed.push_back(id);
             continue;
         }
-        FollowerState fs;
-        fs.last_caught_up = now;
-        fs.last_fetch = now;
-        fs.leader_leo_at_last_fetch = log_->log_end_offset();
-        followers_[id] = fs;
+        const FollowerState& f = followers_.at(id);
+        const bool in_isr = isr_.count(id) != 0;
+        const bool keeping_up = now - f.last_caught_up <= max_lag;
+        // Out = in the ISR but not keeping up.
+        // In: outside, and has every committed record (and is keeping up, so it
+        // isn't dropped again at once).
+        if (in_isr ? keeping_up : (f.leo >= high_watermark_ && keeping_up)) {
+            proposed.push_back(id);
+        }
     }
+    if (std::set<int32_t>(proposed.begin(), proposed.end()) == isr_)
+        return false;
+    *isr = proposed;
+    return true;
 }
 
 bool Partition::AdvanceHighWatermarkLocked() {
+    if (role_ != Role::kLeader) return false;
     int64_t min_leo = log_->log_end_offset();
     for (int32_t id : isr_) {
-        if (id == local_id_) {
-            continue;
-        }
-        min_leo = std::min(min_leo, followers_.at(id).leo);
+        if (id == local_id_) continue;
+        const auto it = followers_.find(id);
+        min_leo =
+            std::min(min_leo, it == followers_.end() ? 0 : it->second.leo);
     }
-
-    if (min_leo <= high_watermark_) return false;  // Never update backwards
-
+    if (min_leo <= high_watermark_) return false;  // never backwards
     high_watermark_ = min_leo;
     return true;
 }
 
 ProduceResult Partition::Append(std::vector<uint8_t>* batch, size_t min_isr,
-                                int64_t* next_offset) {
+                                int64_t* next_offset, int32_t* epoch) {
     ProduceResult result;
     result.topic = topic_;
     result.partition = index_;
@@ -159,6 +202,9 @@ ProduceResult Partition::Append(std::vector<uint8_t>* batch, size_t min_isr,
     if (next_offset) {
         *next_offset = log_->log_end_offset();
     }
+    if (epoch) {
+        *epoch = leader_epoch_;
+    }
     return result;
 }
 
@@ -189,9 +235,10 @@ FetchResult Partition::Read(int64_t offset, size_t max_bytes) {
     return result;
 }
 
-FetchResult Partition::ReadForFollower(
-    int32_t follower_id, int64_t offset, size_t max_bytes,
-    std::chrono::steady_clock::time_point now, FollowerFetchEffects* effects) {
+FetchResult Partition::ReadForFollower(int32_t follower_id, int64_t offset,
+                                       size_t max_bytes, int32_t follower_epoch,
+                                       Clock::time_point now,
+                                       FollowerFetchEffects* effects) {
     FetchResult result;
     result.topic = topic_;
     result.partition = index_;
@@ -199,19 +246,20 @@ FetchResult Partition::ReadForFollower(
 
     std::lock_guard<std::mutex> lock(mu_);
     result.log_start_offset = log_->log_start_offset();
-    if (role_ != Role::kLeader) {
+    result.high_watermark = high_watermark_;
+    if (role_ != Role::kLeader || follower_epoch > leader_epoch_) {
+        // A follower that knows a newer epoch has heard of a newer leader.
         result.error = ErrorCode::kNotLeader;
+    } else if (follower_epoch < leader_epoch_) {
+        result.error =
+            ErrorCode::kFencedEpoch;  // it hasn't heard of this term yet
     } else if (followers_.count(follower_id) == 0) {
         result.error = ErrorCode::kUnknownBroker;
     } else if (offset < log_->log_start_offset() ||
                offset > log_->log_end_offset()) {
         result.error = ErrorCode::kOffsetOutOfRange;
     }
-
-    if (result.error != ErrorCode::kNone) {
-        result.high_watermark = high_watermark_;
-        return result;
-    }
+    if (result.error != ErrorCode::kNone) return result;
 
     // Record progress
     const int64_t leo = log_->log_end_offset();
@@ -231,10 +279,8 @@ FetchResult Partition::ReadForFollower(
     fs.last_fetch = now;
 
     // If outside the ISR and caught up, rejoin the ISR
-    if (isr_.count(follower_id) == 0 && offset >= high_watermark_) {
-        isr_.insert(follower_id);
-        effects->isr_expanded = true;
-    }
+    effects->isr_change_wanted =
+        isr_.count(follower_id) == 0 && offset >= high_watermark_;
 
     // Check if HW should be updated
     effects->hw_advanced = AdvanceHighWatermarkLocked();
@@ -243,7 +289,7 @@ FetchResult Partition::ReadForFollower(
     switch (log_->Read(offset, leo, max_bytes, &result.batches)) {
         case ReadStatus::kOk:
             break;
-        case ReadStatus::kOutOfRange:
+        case ReadStatus::kOutOfRange:  // checked above, can't happen
             result.error = ErrorCode::kOffsetOutOfRange;
             break;
         case ReadStatus::kError:
@@ -253,44 +299,12 @@ FetchResult Partition::ReadForFollower(
     return result;
 }
 
-std::vector<int32_t> Partition::ShrinkIsr(
-    std::chrono::steady_clock::time_point now,
-    std::chrono::milliseconds max_lag, bool* hw_advanced) {
-    std::vector<int32_t> removed;
-    std::lock_guard<std::mutex> lock(mu_);
-
-    if (hw_advanced) {
-        *hw_advanced = false;
-    }
-
-    if (role_ != Role::kLeader) {
-        return removed;
-    }
-
-    for (const auto& entry : followers_) {
-        const int32_t id = entry.first;
-        if (isr_.count(id) != 0 &&
-            now - entry.second.last_caught_up > max_lag) {
-            isr_.erase(id);
-            removed.push_back(id);
-        }
-    }
-
-    // Slow follower may have been the only thing holding the HW back
-    if (!removed.empty()) {
-        const bool moved = AdvanceHighWatermarkLocked();
-        if (hw_advanced) {
-            *hw_advanced = moved;
-        }
-    }
-    return removed;
-}
-
 ErrorCode Partition::AppendReplicated(const uint8_t* data, size_t n,
-                                      int64_t leader_hw) {
+                                      int64_t leader_hw, int32_t leader_epoch) {
     std::lock_guard<std::mutex> lock(mu_);
 
-    if (role_ == Role::kLeader) return ErrorCode::kInvalidRequest;
+    if (role_ != Role::kFollower || leader_epoch != leader_epoch_)
+        return ErrorCode::kFencedEpoch;
 
     if (n > 0 && !log_->AppendAsFollower(data, n)) {
         return errno == EINVAL ? ErrorCode::kCorruptMessage
@@ -305,6 +319,19 @@ ErrorCode Partition::AppendReplicated(const uint8_t* data, size_t n,
     return ErrorCode::kNone;
 }
 
+int64_t Partition::TruncateDiverged(int64_t offset, int32_t leader_epoch) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (role_ != Role::kFollower || leader_epoch != leader_epoch_) return 0;
+    // Go back to the committed prefix, up to the lower of the two HWs. Both are
+    // batch boundaries, so truncation can't split a batch.
+    const int64_t target = std::min(offset, high_watermark_);
+    const int64_t leo = log_->log_end_offset();
+    if (leo <= target) return 0;
+    if (!log_->TruncateTo(target)) return -1;
+    high_watermark_ = std::min(high_watermark_, target);
+    return leo - target;
+}
+
 bool Partition::SaveState() {
     // Serialize saves and write the file outside mu_ (so fsyncs don't hold up
     // appends)
@@ -312,19 +339,19 @@ bool Partition::SaveState() {
     PartitionState state;
     {
         std::lock_guard<std::mutex> lock(mu_);
-
-        if (high_watermark_ == saved_high_watermark_) return true;
-
+        if (high_watermark_ == saved_high_watermark_ &&
+            leader_epoch_ == saved_leader_epoch_) {
+            return true;
+        }
         state.leader_epoch = leader_epoch_;
         state.high_watermark = high_watermark_;
     }
 
-    if (!SavePartitionState(dir_, state)) {
-        return false;
-    }
+    if (!SavePartitionState(dir_, state)) return false;
 
     std::lock_guard<std::mutex> lock(mu_);
     saved_high_watermark_ = state.high_watermark;
+    saved_leader_epoch_ = state.leader_epoch;
     return true;
 }
 
@@ -367,6 +394,11 @@ int32_t Partition::leader_id() const {
     return leader_id_;
 }
 
+Partition::Role Partition::role() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return role_;
+}
+
 bool Partition::is_leader() const {
     std::lock_guard<std::mutex> lock(mu_);
     return role_ == Role::kLeader;
@@ -374,12 +406,21 @@ bool Partition::is_leader() const {
 
 std::vector<int32_t> Partition::isr() const {
     std::lock_guard<std::mutex> lock(mu_);
-    return std::vector<int32_t>(isr_.begin(), isr_.end());
+    std::vector<int32_t> out;
+    for (int32_t id : replicas_) {
+        if (isr_.count(id) != 0) out.push_back(id);
+    }
+    return out;
 }
 
 size_t Partition::isr_size() const {
     std::lock_guard<std::mutex> lock(mu_);
     return isr_.size();
+}
+
+int32_t Partition::isr_version() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return isr_version_;
 }
 
 }  // namespace tributary

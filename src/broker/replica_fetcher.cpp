@@ -1,14 +1,9 @@
 #include "replica_fetcher.h"
 
-#include <chrono>
-#include <mutex>
 #include <utility>
 
-#include "broker/partition.h"
 #include "common/log.h"
 #include "net/connect.h"
-#include "protocol/error_code.h"
-#include "protocol/messages.h"
 #include "protocol/rpc.h"
 
 namespace tributary {
@@ -117,49 +112,73 @@ void ReplicaFetcher::Loop() {
 
 bool ReplicaFetcher::FetchOnce(Socket& socket, int32_t correlation_id,
                                bool* had_error) {
+    std::vector<Partition*> wanted;
+    std::vector<int32_t> epochs;
     FetchRequest request;
     request.replica_id = local_id_;
     request.max_wait_ms = static_cast<int32_t>(options_.max_wait.count());
     request.min_bytes = 1;
 
     for (Partition* p : partitions_) {
+        if (p->role() != Partition::Role::kFollower ||
+            p->leader_id() != leader_.id) {
+            continue;
+        }
+        // Read epoch before offset
+        const int32_t epoch = p->leader_epoch();
+        wanted.push_back(p);
+        epochs.push_back(epoch);
         request.entries.push_back({p->topic(), p->index(), p->log_end_offset(),
-                                   -1, options_.max_bytes_per_partition});
+                                   epoch, options_.max_bytes_per_partition});
+    }
+
+    if (wanted.empty()) {
+        // Nothing to fetch, broker will replace this fetcher.
+        return SleepFor(options_.max_wait);
     }
 
     FetchResponse response;
     if (Call(socket, correlation_id, request, &response) != CallStatus::kOk) {
         return false;
     }
-
-    if (response.results.size() != partitions_.size()) {
+    if (response.results.size() != wanted.size()) {
         LogWarn("replica_fetch_bad_response", {{"leader", leader_.id}});
         return false;
     }
 
     // Leader answers in request order
-    for (size_t i = 0; i < partitions_.size(); i++) {
-        Partition* p = partitions_[i];
+    for (size_t i = 0; i < wanted.size(); i++) {
+        Partition* p = wanted[i];
         const FetchResult& r = response.results[i];
-
         if (r.topic != p->topic() || r.partition != p->index()) {
             LogWarn("replica_fetch_bad_response", {{"leader", leader_.id}});
             return false;
         }
-
         ErrorCode error = r.error;
         if (error == ErrorCode::kNone) {
             error = p->AppendReplicated(r.batches.data(), r.batches.size(),
-                                        r.high_watermark);
-        }
-        if (error != ErrorCode::kNone) {
-            *had_error = true;
-            LogWarn("replica_fetch_error",
+                                        r.high_watermark, epochs[i]);
+        } else if (error == ErrorCode::kOffsetOutOfRange) {
+            // replica log past leaders, reset to committed prefix and fetch
+            // from there
+            const int64_t removed =
+                p->TruncateDiverged(r.high_watermark, epochs[i]);
+            LogWarn("truncated_diverged_log",
                     {{"topic", p->topic()},
                      {"partition", p->index()},
                      {"leader", leader_.id},
-                     {"error", ErrorName(error)},
-                     {"fetch_offset", request.entries[i].fetch_offset}});
+                     {"records_removed", removed},
+                     {"leader_high_watermark", r.high_watermark}});
+            if (removed >= 0) continue;
+        }
+        if (error != ErrorCode::kNone) {
+            *had_error = true;
+            LogDebug("replica_fetch_error",
+                     {{"topic", p->topic()},
+                      {"partition", p->index()},
+                      {"leader", leader_.id},
+                      {"error", ErrorName(error)},
+                      {"fetch_offset", request.entries[i].fetch_offset}});
         }
     }
     return true;

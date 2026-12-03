@@ -47,10 +47,35 @@ struct BrokerOptions {
      */
     int32_t listen_port = -1;
     PartitionLogOptions log_options;
+    /**
+     * acks=all needs at least this many in-sync replicas, leader included.
+     * Capped at replicatoin factor, so single-replica topics still accept
+     * acks=all.
+     */
     size_t min_insync_replicas = 2;
+
+    /**
+     * Amount of time a follower can lag before leaving the ISR.
+     */
     std::chrono::milliseconds replica_lag_max{5000};
+
+    /**
+     * How often high watermark is saved to state file
+     */
     std::chrono::milliseconds hw_checkpoint_interval{1000};
+
     ReplicaFetcherOptions fetcher;
+
+    /**
+     * How often to heartbeat the controller.
+     */
+    std::chrono::milliseconds heartbeat_interval{250};
+
+    /**
+     * Controller's session timeout, beyond which a quiet broker is declared
+     * dead by the controller.
+     */
+    std::chrono::milliseconds session_timeout{3000};
 };
 
 class Broker {
@@ -97,6 +122,19 @@ class Broker {
     uint16_t port() const { return listener_ ? listener_->port() : 0; }
 
     /**
+     * Why the broker stopped itself, if it did. Empty otherwise.
+     */
+    std::string fatal_error() const;
+
+    /**
+     * TESTS ONLY: the controller thread sends nothing while paused, as if
+     * the network between this broker and the controller were cut.
+     */
+    void PauseControllerLinkForTest(bool paused) {
+        controller_paused_ = paused;
+    }
+
+    /**
      * Gets the partition by topic and index. Mostly for testing.
      */
     Partition* FindPartition(const std::string& topic, int32_t index) const;
@@ -117,13 +155,34 @@ class Broker {
         Partition* partition;
         int64_t next_offset;
         size_t required_isr;
+        int32_t epoch;
     };
     void WaitForCommit(int32_t timeout_ms,
                        const std::vector<PendingAck>& pending,
                        ProduceResponse* response);
 
+    // Controller thread and its parts
+    void TalkToController();
+    void ApplyTable(const BrokerHeartbeatResponse& table);
+    void RebuildFetchers();
+
+    /**
+     * Sends ISR changes this broker's partition leaders want. Returns false if
+     * broker needs to register again.
+     */
+    bool ProposeIsrChanges(Socket& socket, int64_t broker_epoch,
+                           int32_t* correlation_id);
+    void WakeControllerThread();
+
+    /**
+     * Steps down from partition leadership and forgets the table.
+     */
+    void FenceSelf(const std::string& why);
+
+    /**
+     * Maintenance thread
+     */
     void Maintain();
-    void ShrinkIsrs();
     void CheckpointAll();
 
     // Wakes fetches waiting for new data. Returns new data version.
@@ -146,8 +205,25 @@ class Broker {
     std::set<Socket*> open_sockets_;
     std::vector<std::thread> threads_;
 
+    // Controller thread and what it shares
+    std::thread controller_thread_;
+    mutable std::mutex controller_mu_;
+    std::condition_variable controller_cv_;
+    Socket* controller_socket_ = nullptr;
+    bool controller_wake_ = false;
+    std::atomic<bool> controller_paused_{false};
+    std::string fatal_error_;
+
+    // Latest table from controller, for metadata requests.
+    mutable std::mutex table_mu_;
+    std::vector<LeaderAndIsr> table_;
+    bool have_table_ = false;
+
     // Created by Start(), stopped by Stop(), joined by Run()
-    std::vector<std::unique_ptr<ReplicaFetcher>> fetchers_;
+    std::mutex fetchers_mu_;
+    std::map<int32_t, std::unique_ptr<ReplicaFetcher>> fetchers_;
+    std::map<int32_t, std::vector<Partition*>> fetcher_plan_;
+
     std::thread maintenance_;
     std::mutex maintenance_mu_;
     std::condition_variable maintenance_cv_;
