@@ -20,7 +20,6 @@
 #include "protocol/rpc.h"
 #include "storage/file_io.h"
 #include "test.h"
-#include "test_util.h"
 #include "verify/verify.h"
 
 namespace tributary {
