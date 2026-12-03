@@ -6,6 +6,8 @@
 #   scripts/cluster.sh start   CONFIG [ID...]   start nodes that aren't running
 #   scripts/cluster.sh stop    CONFIG [ID...]   SIGTERM: clean shutdown
 #   scripts/cluster.sh kill    CONFIG [ID...]   SIGKILL: a simulated crash
+#                                               (stop/kill print "at <us>": when
+#                                               the signal was sent, on that host)
 #   scripts/cluster.sh status  CONFIG           running? listening? per node
 #   scripts/cluster.sh collect CONFIG DIR       copy every node's logs into DIR
 #   scripts/cluster.sh clean   CONFIG           kill everything, delete data and logs
@@ -29,7 +31,7 @@
 set -u
 
 usage() {
-    sed -n '3,15p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '3,17p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
 }
 
@@ -176,22 +178,32 @@ start() {
 }
 
 # signal_nodes SIGNAL [ID...]: signal the nodes, then wait for them to exit.
+#
+# Each line ends "at <us>": the moment the signal was sent, in wall-clock
+# microseconds (the clock of the nodes' "ts_us" log field), read on the
+# node's own host just before pkill, in the same command. Timing a failover
+# from there leaves out the ssh round trips this script makes before and
+# after (about 0.5 to 1 s on Khoury), which a time taken here would include.
+# Grab it with:  K=$(scripts/cluster.sh kill CONFIG 1 | awk '{print $NF}')
 signal_nodes() {
-    local sig=$1 status=0 name host port
+    local sig=$1 status=0 name host port at
     shift
     while read -r name host port; do
         if ! is_running "$host" "$name"; then
             echo "$(label "$name") ($host:$port) not running"
             continue
         fi
-        run_on "$host" "pkill -$sig -u $USER -f '$(pattern "$name")'"
+        # Prints the time only if pkill found the process.
+        at=$(run_on "$host" "t=\$(date +%s%6N); pkill -$sig -u $USER -f '$(pattern "$name")' && echo \$t")
         local gone=0
         for _ in $(seq 50); do
             if ! is_running "$host" "$name"; then gone=1; break; fi
             sleep 0.2
         done
+        # %N is GNU date; elsewhere (macOS) leave the time out.
+        case "$at" in '' | *[!0-9]*) at="" ;; *) at=" at $at" ;; esac
         if [ $gone -eq 1 ]; then
-            echo "$(label "$name") ($host:$port) $([ "$sig" = KILL ] && echo killed || echo stopped)"
+            echo "$(label "$name") ($host:$port) $([ "$sig" = KILL ] && echo killed || echo stopped)$at"
         else
             echo "$(label "$name") ($host:$port) still running after SIG$sig" >&2
             status=1
