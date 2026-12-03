@@ -188,7 +188,7 @@ bool PartitionLog::AppendBatch(const uint8_t* data, size_t n,
     const uint64_t position = entry.segment->size();
 
     if (!entry.segment->Append(data, n)) return false;
-    if (options_.fsync_every_append && !entry.segment->Sync()) {
+    if (sync && !entry.segment->Sync()) {
         // Bytes are in file but not synced. Remove so failed append doesn't
         // affect log
         const int saved = errno;
