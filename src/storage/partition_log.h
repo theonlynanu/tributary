@@ -192,7 +192,8 @@ class PartitionLog {
      * needed, writes, syncs (if enabled), updates the index and the log end
      * offset. Log is unchanged on failure.
      */
-    bool AppendBatch(const uint8_t* data, size_t n, int32_t record_count);
+    bool AppendBatch(const uint8_t* data, size_t n, int32_t record_count,
+                     bool sync);
 
     std::string dir_;
     PartitionLogOptions options_;

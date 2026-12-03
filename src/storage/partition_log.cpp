@@ -103,7 +103,7 @@ std::unique_ptr<PartitionLog> PartitionLog::Open(
             SetError(error, dir + ": segment " + SegmentFileName(base) +
                                 " starts at " + std::to_string(base) +
                                 " but offset " + std::to_string(expected) +
-                                " was expected.");
+                                " was expected (a segment is missing)");
             return nullptr;
         }
 
@@ -175,7 +175,7 @@ bool PartitionLog::Roll() {
 }
 
 bool PartitionLog::AppendBatch(const uint8_t* data, size_t n,
-                               int32_t record_count) {
+                               int32_t record_count, bool sync) {
     // Start a new segment if this batch won't fit
     {
         const Segment& seg = *active().segment;
@@ -213,7 +213,10 @@ int64_t PartitionLog::AppendAsLeader(std::vector<uint8_t>* batch,
 
     const int64_t base = log_end_offset_;
     StampBatch(batch->data(), base, leader_epoch);
-    if (!AppendBatch(batch->data(), batch->size(), h.record_count)) return -1;
+    if (!AppendBatch(batch->data(), batch->size(), h.record_count,
+                     options_.fsync_every_append)) {
+        return -1;
+    }
     return base;
 }
 
@@ -241,11 +244,25 @@ bool PartitionLog::AppendAsFollower(const uint8_t* data, size_t n) {
         expected = h.next_offset();
     }
 
+    // Write them all, then fsync once. If anything fails, cut back to where it
+    // started.
+    const int64_t start = log_end_offset_;
+    bool ok = true;
     for (const Pending& p : pending) {
-        if (!AppendBatch(data + p.position, p.size, p.record_count))
-            return false;
+        if (!AppendBatch(data + p.position, p.size, p.record_count,
+                         /*sync=*/false)) {
+            ok = false;
+            break;
+        }
     }
-    return true;
+    if (ok && options_.fsync_every_append && !pending.empty())
+        ok = active().segment->Sync();
+    if (!ok) {
+        const int saved = errno;
+        TruncateTo(start);
+        errno = saved;
+    }
+    return ok;
 }
 
 ReadStatus PartitionLog::Read(int64_t offset, int64_t max_offset,
@@ -291,7 +308,7 @@ ReadStatus PartitionLog::Read(int64_t offset, int64_t max_offset,
     bool full = false;
     bool first_segment = true;
 
-    for (; it != segments_.end() && !full; it++) {
+    for (; it != segments_.end() && !full; ++it) {
         const Segment& seg = *it->second.segment;
         const uint64_t from = first_segment ? start_position : 0;
         const int64_t from_offset =
@@ -301,7 +318,7 @@ ReadStatus PartitionLog::Read(int64_t offset, int64_t max_offset,
 
         const ScanResult r = seg.Scan(
             from, from_offset, false, [&](const BatchHeader& h, uint64_t) {
-                if (h.next_offset() > max_offset) {
+                if (h.next_offset() > max_offset) {  // not readable yet
                     full = true;
                     return false;
                 }
@@ -377,7 +394,7 @@ bool PartitionLog::TruncateTo(int64_t offset) {
     while (std::prev(segments_.end()) != keep) {
         auto last = std::prev(segments_.end());
         const std::string path = last->second.segment->path();
-        segments_.erase(last);
+        segments_.erase(last);  // closes the file
         if (::unlink(path.c_str()) != 0) return false;
     }
     if (!SyncDir(dir_)) return false;
