@@ -6,6 +6,7 @@
 // follower's AppendReplicated, as the replica fetcher does over TCP.
 
 #include <chrono>
+#include <cstdio>
 #include <memory>
 #include <ostream>
 #include <string>
@@ -277,6 +278,72 @@ void test_follower_rejoins_after_catching_up() {
              int64_t{2});  // rejoining never lowers it
 }
 
+void test_removed_follower_must_fetch_to_rejoin() {
+    // The controller drops follower 3 (it died). It was caught up when it
+    // died, but that's old news: no proposal to add it back until it
+    // fetches again.
+    TempDir d1, d2, d3;
+    const Clock::time_point t = Clock::now();
+    auto leader = open(d1, 1, kThree, t);
+    auto f2 = open(d2, 2);
+    auto f3 = open(d3, 3);
+    const milliseconds lag(1000);
+    append(*leader, 2);
+    for (int i = 0; i < 2; ++i) {
+        replicate(*leader, *f2, 2, t);
+        replicate(*leader, *f3, 3, t);
+    }
+    leader->ApplyIsr({1, 2},
+                     1);  // the controller's doing (returns: did the HW move)
+    CHECK(leader->isr() == V({1, 2}));
+    V proposed;
+    CHECK(!leader->ProposedIsr(t + milliseconds(10), lag, &proposed));
+
+    // It comes back and fetches: now it may rejoin.
+    const Effects fx = replicate(*leader, *f3, 3, t + milliseconds(20));
+    CHECK(fx.isr_change_wanted);
+    CHECK(leader->ProposedIsr(t + milliseconds(30), lag, &proposed));
+    CHECK(proposed == V({1, 2, 3}));
+}
+
+void test_rejoin_needs_the_term_start_not_just_the_hw() {
+    // A new leader whose HW lags behind what an earlier term committed: its
+    // log has 5 records, but its HW is 0. A follower that has fetched only
+    // up to the HW may be missing committed records, so it can't join until
+    // it reaches the log end at the start of the term.
+    TempDir d1, d3;
+    const Clock::time_point t = Clock::now();
+    {
+        auto old = open(d1, 1, {1});
+        append(*old, 5);  // committed in epoch 0
+    }
+    std::remove(
+        (d1.path() + "/partition.state").c_str());  // its HW was never saved
+    auto leader = open_raw(d1, 1, {1, 2, 3});
+    CHECK_EQ(leader->high_watermark(), int64_t{0});
+    leader->BecomeLeader(1, {1, 2}, 0,
+                         t);  // 2 in the ISR, but hasn't fetched: HW stays 0
+    CHECK_EQ(leader->high_watermark(), int64_t{0});
+
+    auto f3 = open_raw(d3, 3, {1, 2, 3});
+    f3->BecomeFollower(1, 1);
+    Effects fx;
+    FetchResult r = leader->ReadForFollower(3, 0, 1, 1, t,
+                                            &fx);  // a small fetch: one batch
+    CHECK_EQ(r.error, ErrorCode::kNone);
+    CHECK(!fx.isr_change_wanted);  // offset 0 >= HW 0, but < term start 5
+    V proposed;
+    CHECK(!leader->ProposedIsr(t, milliseconds(1000), &proposed));
+
+    CHECK_EQ(f3->AppendReplicated(r.batches.data(), r.batches.size(),
+                                  r.high_watermark, 1),
+             ErrorCode::kNone);
+    r = leader->ReadForFollower(3, f3->log_end_offset(), kMax, 1, t, &fx);
+    CHECK(fx.isr_change_wanted);  // at 5: has everything the leader had
+    CHECK(leader->ProposedIsr(t, milliseconds(1000), &proposed));
+    CHECK(proposed == V({1, 2, 3}));
+}
+
 void test_steady_writes_dont_drop_a_healthy_follower() {
     TempDir d1, d2;
     Clock::time_point t = Clock::now();
@@ -446,6 +513,8 @@ int main() {
     tributary::test_min_isr_refuses_before_writing();
     tributary::test_shrink_is_only_a_proposal_until_accepted();
     tributary::test_follower_rejoins_after_catching_up();
+    tributary::test_removed_follower_must_fetch_to_rejoin();
+    tributary::test_rejoin_needs_the_term_start_not_just_the_hw();
     tributary::test_steady_writes_dont_drop_a_healthy_follower();
     tributary::test_slow_follower_is_dropped_even_though_it_fetches();
     tributary::test_new_term_resets_followers();
