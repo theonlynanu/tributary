@@ -145,7 +145,7 @@ def per_acks(rows, column):
     """{acks: (batches, medians, lows, highs)} over the repetitions."""
     out = {}
     for acks, batch, rs in e3a_rows(rows):
-        vals = [v for r in rs if (v := num(r[column])) is not None]
+        vals = [v for v in (num(r[column]) for r in rs) if v is not None]
         if not vals:
             continue
         b, m, lo, hi = out.setdefault(acks, ([], [], [], []))
@@ -231,7 +231,7 @@ def plot_e4(rows, plt):
                                              ("writes_back_ms", "writes acknowledged again", SERIES["1"], 60)]:
         xs, ys, mx, my = [], [], [], []
         for s in sessions:
-            vals = [v for r in rows if int(r["session_ms"]) == s and (v := num(r[col])) is not None]
+            vals = [v for v in (num(r[col]) for r in rows if int(r["session_ms"]) == s) if v is not None]
             xs += [s + dx] * len(vals)
             ys += vals
             if vals:
