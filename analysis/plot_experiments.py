@@ -6,10 +6,12 @@
 RESULTS_DIR defaults to experiments/results, OUT_DIR to docs/figures.
 Writes, for whichever experiments have results:
 
-    OUT_DIR/results.md          a table per experiment (Markdown, for the report)
+    OUT_DIR/results.md                  a table per experiment (Markdown, for the report)
+    OUT_DIR/crash_recovery.png          time to serve again after a crash, against the
+                                        data written before it
     OUT_DIR/ack_levels_throughput.png   records/s against batch size, per acks level
     OUT_DIR/ack_levels_latency.png      p50 and p99 batch latency, same layout
-    OUT_DIR/failover.png     failover times against the session timeout
+    OUT_DIR/failover.png                failover times against the session timeout
 
 The tables need only Python; the figures need matplotlib. If it is missing
 (pip install --user matplotlib), the tables are still written.
@@ -192,6 +194,47 @@ def line_panel(ax, plt, series, ylabel, label_fmt, tick_fmt):
     ax.margins(x=0.25)
 
 
+def plot_crash(rows, plt):
+    pts = [(num(r["kill_at_s"]), num(r["serving_again_ms"]), r["torn_bytes"] != "0") for r in rows]
+    pts = [p for p in pts if p[0] is not None and p[1] is not None]
+    if len(pts) < 2:
+        return
+    fig, ax = plt.subplots(figsize=(7, 4.2), dpi=150)
+    style(ax, plt)
+    for torn, label, (color, marker) in [(False, "kill -9 only", SERIES["0"]),
+                                         (True, "kill -9 + simulated torn write", SERIES["1"])]:
+        xs = [x for x, _, t in pts if t == torn]
+        ys = [y for _, y, t in pts if t == torn]
+        ax.scatter(xs, ys, s=64, color=color, marker=marker, edgecolors="white", linewidths=1.5,
+                   label=label, zorder=3)
+    # Least-squares line over every trial.
+    xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+    mx, my = statistics.mean(xs), statistics.mean(ys)
+    sxx = sum((x - mx) ** 2 for x in xs)
+    if sxx > 0:
+        slope = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx
+        icpt = my - slope * mx
+        syy = sum((y - my) ** 2 for y in ys)
+        r = slope * (sxx / syy) ** 0.5 if syy > 0 else 0
+        lo, hi = min(xs), max(xs)
+        ax.plot([lo, hi], [icpt + slope * lo, icpt + slope * hi], color=INK2, linewidth=1,
+                linestyle="--", zorder=2)
+        ax.annotate(f"{icpt:.0f} ms + {slope:.0f} ms per second of load (r = {r:.2f})",
+                    (hi, icpt + slope * hi), xytext=(-4, 10), textcoords="offset points",
+                    ha="right", fontsize=8.5, color=INK2)
+    ax.set_ylim(bottom=0)
+    ax.set_xlabel("seconds of load before the kill (how much log there was to recover)", color=INK2,
+                  fontsize=9)
+    ax.set_ylabel("kill to leading again, ms", color=INK2, fontsize=9)
+    ax.set_title("Crash recovery: restart, log scan, re-register", loc="left", color=INK, fontsize=11)
+    ax.legend(frameon=False, fontsize=9, loc="upper left", labelcolor=INK)
+    fig.text(0.01, 0.01, "One broker, acks=all load from 4 threads; one dot per trial. Recovery scans "
+             "each partition's newest segment.", fontsize=7.5, color=INK2)
+    fig.tight_layout(rect=(0, 0.04, 1, 1))
+    fig.savefig(os.path.join(OUT, "crash_recovery.png"))
+    plt.close(fig)
+
+
 def plot_e3(rows, plt):
     fig, ax = plt.subplots(figsize=(7, 4.2), dpi=150)
     style(ax, plt)
@@ -282,6 +325,8 @@ def main():
               "or run this on another machine with the results directory)")
         return
     plt.rcParams["font.family"] = "DejaVu Sans"
+    if e1:
+        plot_crash(e1, plt)
     if e3a:
         plot_e3(e3a, plt)
     if e4:
