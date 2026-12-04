@@ -85,7 +85,7 @@ std::string WithCommas(int64_t n) {
  * Returns false if the controller couldn't be reached.
  */
 bool Snapshot(const ClusterConfig& config, const std::string& config_path,
-              const std::string& only_topic) {
+              const std::string& only_topic, const bool show_help) {
     int32_t correlation = 1;
     std::printf("Tributary status   %s   %s\n\n", config_path.c_str(),
                 Now().c_str());
@@ -223,12 +223,14 @@ bool Snapshot(const ClusterConfig& config, const std::string& config_path,
         std::printf("  committed records in %s: %s\n\n", t.name.c_str(),
                     WithCommas(total).c_str());
     }
-    std::printf(
-        "EPOCH goes up at every leader change. ISR: replicas with every "
-        "committed record; a\n"
-        "partition's leader is always one of them. HIGH WATERMARK: records "
-        "below it are\n"
-        "committed (on every in-sync replica) and visible to consumers.\n");
+    if (show_help) {
+        std::printf(
+            "EPOCH goes up at every leader change. ISR: replicas with every "
+            "committed record; a\n"
+            "partition's leader is always one of them. HIGH WATERMARK: records "
+            "below it are\n"
+            "committed (on every in-sync replica) and visible to consumers.\n");
+    }
     return true;
 }
 
@@ -251,7 +253,10 @@ int main(int argc, char** argv) {
     const std::string topic = args.Get("--topic");
 
     if (!args.Has("--watch")) {
-        return Snapshot(config, args.Get("--config"), topic) ? 0 : 1;
+        return Snapshot(config, args.Get("--config"), topic,
+                        args.Has("--show-help"))
+                   ? 0
+                   : 1;
     }
     int64_t seconds = 1;
     if (!args.Get("--watch").empty() &&
@@ -263,7 +268,7 @@ int main(int argc, char** argv) {
     const bool tty = ::isatty(STDOUT_FILENO);
     while (true) {
         if (tty) std::printf("\x1b[H\x1b[2J");  // clear the screen
-        Snapshot(config, args.Get("--config"), topic);
+        Snapshot(config, args.Get("--config"), topic, args.Has("--show-help"));
         std::printf("\n(refreshing every %llds; Ctrl-C to stop)\n",
                     static_cast<long long>(seconds));
         std::fflush(stdout);

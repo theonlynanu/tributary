@@ -61,7 +61,12 @@ on_host() { # HOST COMMAND
 
 preflight() { # CONFIG
 	local host left
-	[ -x "$BIN/loadgen" ] || die "no $BIN/loadgen: build first (make -j8)"
+	# Every program, built from the current sources. make -q only checks
+	local prog
+	for prog in controller broker status produce consume loadgen checker; do
+		[ -x "$BIN/$prog" ] || die "no $BIN/$prog: build first (make -j8)"
+	done
+	make -q apps 2>/dev/null || die "the build is older than the sources: rebuild first (make -j8)"
 	if pgrep -u "$USER" -x loadgen >/dev/null; then
 		die "a loadgen is still running: pkill -u $USER loadgen"
 	fi
@@ -182,10 +187,24 @@ kill_leaders() {
 	echo "$done"
 }
 
+# Stops a background loadgen now: SIGTERM, then SIGKILL if it hasn't
+# exited within 2 s. (On SIGTERM it finishes the batches in flight, which
+# can take up to its 10 s client timeout if the cluster is going away too.)
+stop_load_now() {
+	[ -n "$LGPID" ] || return 0
+	kill "$LGPID" 2>/dev/null
+	local i
+	for i in $(seq 20); do
+		kill -0 "$LGPID" 2>/dev/null || return 0
+		sleep 0.1
+	done
+	kill -9 "$LGPID" 2>/dev/null
+}
+
 # Stops the load and the cluster on any exit, so an interrupted experiment
 # leaves nothing running.
 cleanup_on_exit() { # CONFIG
 	CLEANUP_CFG=$1
-	trap '[ -n "$LGPID" ] && kill "$LGPID" 2> /dev/null; $S stop "$CLEANUP_CFG" > /dev/null 2>&1' EXIT
+	trap 'stop_load_now; $S stop "$CLEANUP_CFG" > /dev/null 2>&1' EXIT
 	trap 'exit 130' INT TERM
 }
