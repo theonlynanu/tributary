@@ -22,38 +22,38 @@ preflight "$CFG"
 cleanup_on_exit "$CFG"
 mkdir -p "$RESULTS"
 rm -rf "${RUNS:?}/$NAME"
-echo "rep,acks,kills,acked,lost,moved,out_of_order,duplicates,unacknowledged,records_per_s,errors" > "$OUT"
+echo "rep,acks,kills,acked,lost,moved,out_of_order,duplicates,unacknowledged,records_per_s,errors" >"$OUT"
 note "$NAME: $((REPS * 2)) runs of $DURATION s, $KILLS leader kills each, on $CFG; results in $OUT"
 
 for rep in $(seq "$REPS"); do
-    for acks in 1 all; do
-        R=$RUNS/$NAME/rep$rep-acks$acks
-        mkdir -p "$R/logs"
-        fresh "$CFG"
-        start_load "$CFG" "$R" --threads 4 --batch 10 --duration "$DURATION" --acks "$acks" \
-            --acks-out "$R/acks.txt" --latency-out "$R/lat.csv"
-        kills=$(kill_leaders "$CFG" "$R" "$KILLS" "$DOWN" 3)
-        wait_load
-        # Let a just-restarted broker rejoin before reading back.
-        wait_full "$CFG" 3 30
-        check "$CFG" "$R"
-        $S collect "$CFG" "$R/logs" > /dev/null
-        c=$(json "$R/check.json" 'd["acked"]' 'd["lost"]' 'd["moved"]' 'd["out_of_order"]' \
-            'd["duplicates"]' 'd["unacknowledged"]')
-        l=$(json "$R/summary.json" 'd["records_per_s"]' 'sum(d["errors"].values())')
-        echo "$rep,$acks,$kills,$c,$l" >> "$OUT"
-        note "rep $rep acks=$acks: $kills kills; acked,lost,moved,out_of_order,dups,unacked = $c"
-    done
+	for acks in 1 all; do
+		R=$RUNS/$NAME/rep$rep-acks$acks
+		mkdir -p "$R/logs"
+		fresh "$CFG"
+		start_load "$CFG" "$R" --threads 4 --batch 10 --duration "$DURATION" --acks "$acks" \
+			--acks-out "$R/acks.txt" --latency-out "$R/lat.csv"
+		kills=$(kill_leaders "$CFG" "$R" "$KILLS" "$DOWN" 3)
+		wait_load
+		# Let a just-restarted broker rejoin before reading back.
+		wait_full "$CFG" 3 30
+		check "$CFG" "$R"
+		$S collect "$CFG" "$R/logs" >/dev/null
+		c=$(json "$R/check.json" 'd["acked"]' 'd["lost"]' 'd["moved"]' 'd["out_of_order"]' \
+			'd["duplicates"]' 'd["unacknowledged"]')
+		l=$(json "$R/summary.json" 'd["records_per_s"]' 'sum(d["errors"].values())')
+		echo "$rep,$acks,$kills,$c,$l" >>"$OUT"
+		note "rep $rep acks=$acks: $kills kills; acked,lost,moved,out_of_order,dups,unacked = $c"
+	done
 done
-$S clean "$CFG" > /dev/null
+$S clean "$CFG" >/dev/null
 
-python3 - "$OUT" << 'EOF'
+python3 - "$OUT" <<'EOF'
 import csv, sys
 rows = list(csv.DictReader(open(sys.argv[1])))
 for acks in ("1", "all"):
     rs = [r for r in rows if r["acks"] == acks]
     lost = [int(r["lost"] or 0) for r in rs]
     kills = sum(int(r["kills"] or 0) for r in rs)
-    print(f"E3 durability acks={acks}: {len(rs)} runs, {kills} leader kills, "
+    print(f"durability acks={acks}: {len(rs)} runs, {kills} leader kills, "
           f"acknowledged records lost per run: {lost}")
 EOF
