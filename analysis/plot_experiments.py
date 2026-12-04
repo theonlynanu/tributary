@@ -7,9 +7,9 @@ RESULTS_DIR defaults to experiments/results, OUT_DIR to docs/figures.
 Writes, for whichever experiments have results:
 
     OUT_DIR/results.md          a table per experiment (Markdown, for the report)
-    OUT_DIR/e3_throughput.png   records/s against batch size, per acks level
-    OUT_DIR/e3_latency.png      p50 and p99 batch latency, same layout
-    OUT_DIR/e4_failover.png     failover times against the session timeout
+    OUT_DIR/ack_levels_throughput.png   records/s against batch size, per acks level
+    OUT_DIR/ack_levels_latency.png      p50 and p99 batch latency, same layout
+    OUT_DIR/failover.png     failover times against the session timeout
 
 The tables need only Python; the figures need matplotlib. If it is missing
 (pip install --user matplotlib), the tables are still written.
@@ -145,7 +145,7 @@ def per_acks(rows, column):
     """{acks: (batches, medians, lows, highs)} over the repetitions."""
     out = {}
     for acks, batch, rs in e3a_rows(rows):
-        vals = [num(r[column]) for r in rs if num(r[column]) is not None]
+        vals = [v for r in rs if (v := num(r[column])) is not None]
         if not vals:
             continue
         b, m, lo, hi = out.setdefault(acks, ([], [], [], []))
@@ -202,7 +202,7 @@ def plot_e3(rows, plt):
     fig.text(0.01, 0.01, "3 brokers, replication factor 3, 4 producer threads, 100-byte records. "
              "Line: median of runs; bar: min to max.", fontsize=7.5, color=INK2)
     fig.tight_layout(rect=(0, 0.04, 1, 1))
-    fig.savefig(os.path.join(OUT, "e3_throughput.png"))
+    fig.savefig(os.path.join(OUT, "ack_levels_throughput.png"))
     plt.close(fig)
 
     fig, axes = plt.subplots(1, 2, figsize=(10, 4.2), dpi=150, sharey=True)
@@ -215,7 +215,7 @@ def plot_e3(rows, plt):
     fig.text(0.01, 0.01, "Send to acknowledgement (acks=0: to the send). Line: median of runs; bar: min to max.",
              fontsize=7.5, color=INK2)
     fig.tight_layout(rect=(0, 0.04, 1, 1))
-    fig.savefig(os.path.join(OUT, "e3_latency.png"))
+    fig.savefig(os.path.join(OUT, "ack_levels_latency.png"))
     plt.close(fig)
 
 
@@ -231,7 +231,7 @@ def plot_e4(rows, plt):
                                              ("writes_back_ms", "writes acknowledged again", SERIES["1"], 60)]:
         xs, ys, mx, my = [], [], [], []
         for s in sessions:
-            vals = [num(r[col]) for r in rows if int(r["session_ms"]) == s and num(r[col]) is not None]
+            vals = [v for r in rows if int(r["session_ms"]) == s and (v := num(r[col])) is not None]
             xs += [s + dx] * len(vals)
             ys += vals
             if vals:
@@ -248,14 +248,14 @@ def plot_e4(rows, plt):
     ax.set_title("Leader failover time against the session timeout", loc="left", color=INK, fontsize=11)
     ax.legend(frameon=False, fontsize=9, loc="upper left", labelcolor=INK)
     fig.tight_layout()
-    fig.savefig(os.path.join(OUT, "e4_failover.png"))
+    fig.savefig(os.path.join(OUT, "failover.png"))
     plt.close(fig)
 
 
 def main():
     os.makedirs(OUT, exist_ok=True)
-    e1, e3a, e3b = read("e1_crash"), read("e3_throughput"), read("e3_durability")
-    e4, e4c = read("e4_failover"), read("e4_failover_checks")
+    e1, e3a, e3b = read("crash"), read("ack_levels_throughput"), read("ack_levels_durability")
+    e4, e4c = read("failover"), read("failover_checks")
     parts = []
     if e1:
         parts.append(e1_table(e1))

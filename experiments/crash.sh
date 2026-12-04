@@ -4,12 +4,13 @@
 #
 #   ./experiments/crash.sh [CONFIG]         (default config/single.conf)
 
+# shellcheck disable=1091
 source "$(dirname "$0")/lib.sh"
 
 CFG=${1:-config/single.conf}
 TRIALS=${TRIALS:-20}
 DURATION=${DURATION:-10}
-NAME=e1_crash
+NAME=crash
 OUT=$RESULTS/$NAME.csv
 [ "$DURATION" -ge 6 ] || die "DURATION must be at least 6"
 [ -f "$CFG" ] || die "no config $CFG"

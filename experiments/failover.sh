@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 #
-# E4: how long a leader failure stops writes, against the session timeout.
+# How long a leader failure stops writes, against the session timeout.
 #
 #   experiments/failover.sh [CONFIG]       (default config/cluster.conf)
 
+# shellcheck disable=1091
 source "$(dirname "$0")/lib.sh"
 
 BASE=${1:-config/cluster.conf}
 SESSIONS=${SESSIONS:-1000 2000 3000 5000}
 REPS=${REPS:-2}
 KILLS=${KILLS:-3}
-NAME=e4_failover
+NAME=failover
 OUT=$RESULTS/$NAME.csv
 [ -f "$BASE" ] || die "no config $BASE"
 
@@ -25,7 +26,7 @@ note "$NAME: session timeouts $SESSIONS ms, $REPS reps, $KILLS kills each, from 
 
 for rep in $(seq "$REPS"); do
 	for session in $SESSIONS; do
-		CFG=experiments/generated/e4-session-$session.conf
+		CFG=experiments/generated/failover-session-$session.conf
 		make_config "$BASE" "$CFG" session_timeout_ms "$session" heartbeat_interval_ms 250
 		CLEANUP_CFG=$CFG
 		down=$(((session + 999) / 1000 + 3))

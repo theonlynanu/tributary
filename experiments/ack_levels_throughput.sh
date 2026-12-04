@@ -4,6 +4,7 @@
 #
 #   experiments/ack_levels_throughput.sh [CONFIG]     (default config/cluster.conf)
 
+# shellcheck disable=1091
 source "$(dirname "$0")/lib.sh"
 
 CFG=${1:-config/cluster.conf}
@@ -12,7 +13,7 @@ DURATION=${DURATION:-15}
 BATCHES=${BATCHES:-1 10 100}
 ACKS=${ACKS:-0 1 all}
 THREADS=${THREADS:-4}
-NAME=e3_throughput
+NAME=ack_levels_throughput
 OUT=$RESULTS/$NAME.csv
 [ -f "$CFG" ] || die "no config $CFG"
 
