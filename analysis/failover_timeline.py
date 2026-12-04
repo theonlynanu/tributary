@@ -4,6 +4,10 @@
     python3 analysis/failover_timeline.py RUN_DIR KILL_US BROKER [TOPIC] [PARTITION]
     python3 analysis/failover_timeline.py RUN_DIR --kills FILE [TOPIC] [PARTITION]
 
+Add --csv (anywhere) for one CSV row per kill instead of text: the columns
+are named in its header line; times are milliseconds after the kill, empty
+if the event never happened.
+
 RUN_DIR holds lat.csv (from loadgen --latency-out) and logs/ (from
 cluster.sh collect). KILL_US is when the broker was killed, in wall-clock
 microseconds: the number at the end of "cluster.sh kill"'s output line,
@@ -84,7 +88,12 @@ def load_batches(run):
                 for r in csv.DictReader(f)]
 
 
-def report(events, batches, kill, broker, end, topic, partition):
+CSV_COLUMNS = ["kill_us", "broker", "declared_dead_ms", "elected_ms", "serving_ms",
+               "first_ack_ms", "writes_back_ms", "longest_wait_led_ms", "longest_wait_isr_ms",
+               "failed_batches", "partitions_led", "partitions_in_isr"]
+
+
+def report(events, batches, kill, broker, end, topic, partition, as_csv=False):
     def in_window(e, event):
         return e.get("event") == event and kill <= e["ts_us"] < end
 
@@ -139,6 +148,18 @@ def report(events, batches, kill, broker, end, topic, partition):
         elif serving.get(p) is not None and done >= serving[p]:
             first_ack[p] = min(first_ack.get(p, done), done)
 
+    if as_csv:
+        def num(t):
+            return "" if t is None else f"{(t - kill) / 1000:.1f}"
+        e = moved.get(partition)
+        all_back = max(first_ack.values()) if moved and all(p in first_ack for p in moved) else None
+        row = [kill, broker, num(expired), num(e["ts_us"]) if e else "",
+               num(serving.get(partition)) if e else "", num(first_ack.get(partition)) if e else "",
+               num(all_back), f"{longest / 1000:.1f}", f"{longest_any / 1000:.1f}",
+               sum(failed_any.values()), len(moved), len(in_isr)]
+        print(",".join(str(x) for x in row))
+        return
+
     print(f"broker {broker} killed: declared dead {ms(expired).strip()}")
     if partition in moved:
         e = moved[partition]
@@ -170,6 +191,8 @@ def report(events, batches, kill, broker, end, topic, partition):
 
 def main():
     args = sys.argv[1:]
+    as_csv = "--csv" in args
+    args = [a for a in args if a != "--csv"]
     if len(args) >= 3 and args[1] == "--kills":
         run, kills_file, rest = args[0], args[2], args[3:]
         kills = []
@@ -192,11 +215,13 @@ def main():
 
     events, batches = load_events(run), load_batches(run)
     kills.sort()
+    if as_csv:
+        print(",".join(CSV_COLUMNS))
     for i, (kill, broker) in enumerate(kills):
         end = kills[i + 1][0] if i + 1 < len(kills) else float("inf")
-        if i:
+        if i and not as_csv:
             print()
-        report(events, batches, kill, broker, end, topic, partition)
+        report(events, batches, kill, broker, end, topic, partition, as_csv)
 
 
 if __name__ == "__main__":

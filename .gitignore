@@ -4,6 +4,7 @@ experiments/*/raw/
 *.test
 *.log
 *.DS_Store
+experiments/generated/
 
 __pycache__/
 .clangd
