@@ -25,7 +25,6 @@ DATA=$(data_dir "$CFG")
 echo "trial,batch,kill_at_s,log_bytes,scan_bytes,torn_bytes,acked,lost,moved,out_of_order,duplicates,unacknowledged,torn_tail,bytes_removed,serving_again_ms,longest_wait_ms,failed_batches" >"$OUT"
 total=$((TRIALS * $(echo "$BATCHES" | wc -w)))
 note "$NAME: $TRIALS trials of $DURATION s per batch size ($BATCHES), $total in all, on $CFG; results in $OUT"
-note "$NAME: $TRIALS trials of $DURATION s on $CFG; results in $OUT"
 
 trial=0
 for batch in $BATCHES; do
