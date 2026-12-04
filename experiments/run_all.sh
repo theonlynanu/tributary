@@ -10,7 +10,7 @@ mkdir -p experiments/results
 LOG=experiments/results/run_all.log
 : > "$LOG"
 
-for e in e1_crash e3_throughput e3_durability e4_failover; do
+for e in crash ack_levels_throughput ack_levels_durability failover; do
     cfg=${CLUSTER_CONFIG:-config/cluster.conf}
     [ "$e" = e1_crash ] && cfg=${SINGLE_CONFIG:-config/single.conf}
     echo "=== $e on $cfg ($(date +%H:%M:%S))" | tee -a "$LOG"
