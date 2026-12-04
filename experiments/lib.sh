@@ -13,7 +13,9 @@ S=scripts/cluster.sh
 BIN=./build/bin
 SSH=(ssh -n -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new)
 LGPID=""
-export RESULTS=$REPO/experiments/results
+# RESULTS can be set to keep a run's CSVs apart from the committed ones.
+export RESULTS=${RESULTS:-$REPO/experiments/results}
+case "$RESULTS" in /*) ;; *) RESULTS=$REPO/$RESULTS ;; esac
 export RUNS=/tmp/$USER/runs
 
 die() {
