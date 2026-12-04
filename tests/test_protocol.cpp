@@ -87,8 +87,11 @@ MetadataResponse sample_metadata_response() {
     m.brokers = {{1, "linux-075.khoury.northeastern.edu", 41101},
                  {2, "localhost", 41102}};
     m.topics = {
-        {"orders", ErrorCode::kNone, {{0, 1, 3}, {1, 2, 3}, {2, -1, 5}}},
+        {"orders", ErrorCode::kNone,
+         {{0, 1, 3, {1, 2, 3}, {1, 2}}, {1, 2, 3, {2, 3, 1}, {2, 3, 1}},
+          {2, -1, 5, {3, 1, 2}, {3}}}},
         {"missing", ErrorCode::kUnknownTopicOrPartition, {}}};
+    m.live_brokers = {1, 2};
     return m;
 }
 
@@ -161,9 +164,14 @@ void test_metadata_round_trip() {
         CHECK_EQ(resp.topics[0].partitions.size(), size_t{3});
         if (resp.topics[0].partitions.size() == 3) {
             CHECK_EQ(resp.topics[0].partitions[2].leader_id, -1);
+            CHECK(resp.topics[0].partitions[0].replicas ==
+                  std::vector<int32_t>({1, 2, 3}));
+            CHECK(resp.topics[0].partitions[0].isr == std::vector<int32_t>({1, 2}));
+            CHECK(resp.topics[0].partitions[2].isr == std::vector<int32_t>({3}));
         }
         CHECK(resp.topics[1].partitions.empty());
     }
+    CHECK(resp.live_brokers == std::vector<int32_t>({1, 2}));
 }
 
 void test_empty_messages_round_trip() {

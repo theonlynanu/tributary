@@ -291,8 +291,16 @@ void test_metadata_from_the_controller() {
     CHECK_EQ(resp.brokers.size(), size_t{3});
     CHECK_EQ(resp.topics.size(), size_t{1});
     if (resp.topics.size() == 1 && resp.topics[0].partitions.size() == 3) {
-        CHECK_EQ(resp.topics[0].partitions[1].leader_id, 2);
+        const PartitionMetadata& p1 = resp.topics[0].partitions[1];
+        CHECK_EQ(p1.leader_id, 2);
+        // Replicas and ISR come with it: every replica, preferred leader
+        // first, and at the start every replica is in sync.
+        CHECK_EQ(p1.replicas.size(), size_t{3});
+        if (!p1.replicas.empty()) CHECK_EQ(p1.replicas[0], 2);
+        CHECK_EQ(p1.isr.size(), size_t{3});
     }
+    // Every broker is presumed alive during its startup grace.
+    CHECK(resp.live_brokers == std::vector<int32_t>({1, 2, 3}));
     req.topics = {"nope"};
     CHECK(Call(s, 2, req, &resp) == CallStatus::kOk);
     if (resp.topics.size() == 1)
