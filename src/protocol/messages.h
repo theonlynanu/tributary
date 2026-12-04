@@ -146,6 +146,8 @@ struct PartitionMetadata {
     int32_t partition = 0;
     int32_t leader_id = -1;
     int32_t leader_epoch = 0;
+    std::vector<int32_t> replicas;  // every replica, preferred leader first
+    std::vector<int32_t> isr;       // the in-sync replicas, as the controller knows them
 };
 
 struct TopicMetadata {
@@ -156,8 +158,11 @@ struct TopicMetadata {
 
 struct MetadataResponse {
     static constexpr MessageType kType = MessageType::kMetadataResponse;
-    std::vector<BrokerInfo> brokers;
+    std::vector<BrokerInfo> brokers;  // every broker in the config
     std::vector<TopicMetadata> topics;
+    // The brokers the controller currently considers alive. Only the
+    // controller knows; a broker's answer leaves this empty.
+    std::vector<int32_t> live_brokers;
 };
 
 // -------------- CONTROLLER MESSAGING -------------- //

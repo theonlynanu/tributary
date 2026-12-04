@@ -368,12 +368,14 @@ MetadataResponse Controller::HandleMetadata(
         } else {
             for (int32_t p = 0; p < tc->partitions; ++p) {
                 const LeaderAndIsr* row = state_.Find(name, p);
-                topic.partitions.push_back(
-                    {p, row->leader_id, row->leader_epoch});
+                topic.partitions.push_back({p, row->leader_id,
+                                            row->leader_epoch, row->replicas,
+                                            row->isr});
             }
         }
         response.topics.push_back(std::move(topic));
     }
+    response.live_brokers = state_.LiveBrokers();
     return response;
 }
 

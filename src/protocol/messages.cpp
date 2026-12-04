@@ -23,7 +23,8 @@ constexpr size_t kMinFetchResult = 2 + 4 + 2 + 8 + 8 + 4;
 constexpr size_t kMinString = 2;
 // id, host, port
 constexpr size_t kMinBrokerInfo = 4 + 2 + 2;
-constexpr size_t kMinPartitionMetadata = 4 + 4 + 4;
+// partition, leader, epoch, replicas, isr
+constexpr size_t kMinPartitionMetadata = 4 + 4 + 4 + 4 + 4;
 // name, error, partitions
 constexpr size_t kMinTopicMetadata = 2 + 2 + 4;
 // topic, 4 x i32, 2 lists
@@ -168,12 +169,14 @@ void Put(ByteWriter& w, const PartitionMetadata& p) {
     w.i32(p.partition);
     w.i32(p.leader_id);
     w.i32(p.leader_epoch);
+    PutInts(w, p.replicas);
+    PutInts(w, p.isr);
 }
 bool Get(ByteReader& r, PartitionMetadata* p) {
     p->partition = r.i32();
     p->leader_id = r.i32();
     p->leader_epoch = r.i32();
-    return r.ok();
+    return r.ok() && GetInts(r, &p->replicas) && GetInts(r, &p->isr);
 }
 
 void Put(ByteWriter& w, const TopicMetadata& t) {
@@ -300,10 +303,12 @@ bool Decode(ByteReader& r, MetadataRequest* m) {
 void Encode(ByteWriter& w, const MetadataResponse& m) {
     PutList(w, m.brokers, kPut);
     PutList(w, m.topics, kPut);
+    PutInts(w, m.live_brokers);
 }
 bool Decode(ByteReader& r, MetadataResponse* m) {
     return GetList(r, kMinBrokerInfo, &m->brokers, kGet) &&
-           GetList(r, kMinTopicMetadata, &m->topics, kGet);
+           GetList(r, kMinTopicMetadata, &m->topics, kGet) &&
+           GetInts(r, &m->live_brokers);
 }
 
 void Encode(ByteWriter& w, const BrokerRegisterRequest& m) {

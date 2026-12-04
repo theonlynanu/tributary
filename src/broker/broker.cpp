@@ -484,13 +484,17 @@ MetadataResponse Broker::HandleMetadata(const MetadataRequest& request) const {
         if (!tc) {
             topic.error = ErrorCode::kUnknownTopicOrPartition;
         } else {
-            for (int32_t p = 0; p < tc->partitions; ++p)
-                topic.partitions.push_back({p, -1, 0});
+            for (int32_t p = 0; p < tc->partitions; p++) {
+                PartitionMetadata unknown;  // no leader known yet
+                unknown.partition = p;
+                topic.partitions.push_back(unknown);
+            }
             for (const LeaderAndIsr& row : table_) {
                 if (row.topic == name && row.partition >= 0 &&
                     row.partition < tc->partitions) {
                     topic.partitions[static_cast<size_t>(row.partition)] = {
-                        row.partition, row.leader_id, row.leader_epoch};
+                        row.partition, row.leader_id, row.leader_epoch,
+                        row.replicas, row.isr};
                 }
             }
         }
